@@ -932,7 +932,8 @@ def create_app(cfg) -> FastAPI:
         if not u:
             raise HTTPException(404, "unknown user")
         v = body.get("value")
-        return estimate(cfg, _row(u), body.get("mode", "now"), int(v) if v else None, conn)
+        return estimate(cfg, _row(u), body.get("mode", "now"), int(v) if v else None, conn,
+                        quotes=bool(body.get("quotes", True)))
 
     @app.post("/api/watch")
     def watch_add(body: dict = Body(...)):

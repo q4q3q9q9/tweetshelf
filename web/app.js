@@ -764,14 +764,18 @@
       <div class="form"><label class="field"><span>回溯范围</span><select id="w-mode">${modes.map(([v, t]) => `<option value="${v}" ${mode === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>
         ${mode === "count" || mode === "months" ? `<label class="field"><span>${mode === "count" ? "条数" : "月数"}</span><input id="w-value" type="number" min="1" value="${esc(val)}"></label>` : ""}</div>
       <div class="row"><label class="check"><input type="checkbox" id="w-rt" ${(T.rt ?? d["watch.default_retweets"]) ? "checked" : ""}>抓转推</label><label class="check"><input type="checkbox" id="w-rp" ${(T.rp ?? d["watch.default_replies"]) ? "checked" : ""}>抓回复</label><label class="check"><input type="checkbox" id="w-qt" ${(T.qt ?? true) ? "checked" : ""}>保留引用转推</label></div>
-      <div class="row"><span class="muted" id="w-est">${T.est ? `预计最多 ${T.est.max_posts} 条，约 ${money3(T.est.max_usd)}（按本地平均每条 ${T.est.avg_media} 个媒体估算；作者资料和被引用推文另算）` : ""}</span><span style="flex:1"></span>
+      <div class="row"><span class="muted" id="w-est">${estText(T.est)}</span><span style="flex:1"></span>
         <button class="tool" id="w-cancel">取消</button><button class="tool primary" id="w-add">确认添加</button></div></div></div>`;
+  }
+  function estText(e) {
+    return e ? `预计最多 ${e.max_posts} 条，约 ${money3(e.max_usd)}（按本地平均每条 ${e.avg_media} 个媒体估算；作者资料和被引用推文另算）${e.note ? "。" + e.note : ""}` : "";
   }
   async function updateEstimate() {
     if (!T.cand) return;
     const mode = T.mode ?? S.settings["watch.default_backfill"], value = T.value ?? S.settings["watch.default_value"];
-    try { T.est = await api("/api/watch/estimate", { method: "POST", body: { user_id: T.cand.id, mode, value } }); } catch { T.est = null; }
-    const el = document.getElementById("w-est"); if (el && T.est) el.textContent = `预计最多 ${T.est.max_posts} 条，约 ${money3(T.est.max_usd)}（按本地平均每条 ${T.est.avg_media} 个媒体估算；作者资料和被引用推文另算）`;
+    const qt = document.getElementById("w-qt"), quotes = qt ? qt.checked : (T.qt ?? true);
+    try { T.est = await api("/api/watch/estimate", { method: "POST", body: { user_id: T.cand.id, mode, value, quotes } }); } catch { T.est = null; }
+    const el = document.getElementById("w-est"); if (el && T.est) el.textContent = estText(T.est);
   }
 
   // ------------------------------------------------------------------ costs page
@@ -1138,7 +1142,8 @@
       if (t.id === "date") { S.date = t.value; return loadFirst(); }
       if (t.id === "w-mode") { T.mode = t.value; const v = document.getElementById("w-value"); if (v) T.value = Number(v.value); saveCandOpts(); await renderTasks(); return updateEstimate(); }
       if (t.id === "w-value") { T.value = Number(t.value); return updateEstimate(); }
-      if (["w-rt", "w-rp", "w-qt"].includes(t.id)) return saveCandOpts();
+      if (t.id === "w-qt") { saveCandOpts(); return updateEstimate(); }
+      if (["w-rt", "w-rp"].includes(t.id)) return saveCandOpts();
       if (t.id === "m-text") return;
       if (t.id === "wb-mode") { W.mode = t.value; const v = document.getElementById("wb-value"); if (v) v.hidden = !["count", "months"].includes(t.value); return; }
       if (t.id === "wb-value") { W.value = Number(t.value); return; }

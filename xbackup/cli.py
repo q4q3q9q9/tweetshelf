@@ -115,7 +115,7 @@ def cmd_watch(cfg, conn, args):
         value = int(v)
     with job(cfg, conn, "watch-add") as (cli, s):
         u = resolve_target(cli, conn, args.target)
-        est = estimate(cfg, u, mode, value)
+        est = estimate(cfg, u, mode, value, quotes=not args.no_quotes)
         print(json.dumps({"user_id": u["user_id"], "username": u["username"], "name": u["display_name"],
                           "tweet_count": u["tweet_count"], "status": u["status"],
                           "backfill": f"{mode}:{value}" if value else mode, "estimate": est},

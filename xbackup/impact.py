@@ -109,10 +109,11 @@ def preview(cfg, conn, changes: dict) -> dict:
             if not u:
                 continue
             mode, value = new.get("mode", "now"), new.get("value")
-            est = estimate(cfg, dict(u), mode, value, conn)
+            est = estimate(cfg, dict(u), mode, value, conn, quotes=bool(new.get("quotes", True)))
             ppd = _user_posts_per_day(conn, uid)
             add(f"开始抓取 @{u['username']}", once=est["max_usd"], daily=ppd * unit["post"],
-                detail=f"回溯最多 {est['max_posts']} 条；之后按 TA 平均约 {ppd:.1f} 条/天估算（不含转推和回复）")
+                detail=f"回溯最多 {est['max_posts']} 条；之后按 TA 平均约 {ppd:.1f} 条/天估算（不含转推和回复）"
+                       + (f"。{est['note']}" if est.get("note") else ""))
             continue
         if key == "action:likes-fill":
             n = conn.execute("""SELECT COUNT(*) FROM owned_items o JOIN tweets t USING(tweet_id)
@@ -184,6 +185,8 @@ def preview(cfg, conn, changes: dict) -> dict:
             else:
                 detail = (f"从已存最旧的那条继续往前，最多再读 {ch['max_posts']} 条（按上限估算）；"
                           f"之前回溯读过的 {ch['progress']} 条不会重复付费")
+                if ch.get("note"):
+                    detail += "。" + ch["note"]
                 if mode == "all-max":
                     detail += ("。用全量搜索往前找，X 按这个推主的转推 / 回复 / 引用设置先过滤，只为留下的付费；"
                                "上限按 TA 的总条数（含转推和回复）估算，转推、回复多的人实际会少很多。"
@@ -238,11 +241,11 @@ def preview(cfg, conn, changes: dict) -> dict:
                 mode, val = w["backfill_mode"], w["backfill_value"]
                 if new and mode and mode != "now" and history_refetch_needed(conn, uid, new_key):
                     u = conn.execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone()
-                    est = estimate(cfg, dict(u), mode, val, conn)
+                    est = estimate(cfg, dict(u), mode, val, conn, quotes=bool(vals["keep_quotes"]))
                     once = est["max_usd"]
                     label = _mode_label(mode, val)
                     history = (f"；之前抓的历史里没有{what}，会按「{label}」重新回溯最多 {est['max_posts']} 条"
-                               "（已存的推文也要重新读，X 照样收费）")
+                               "（已存的推文也要重新读，X 照样收费）") + (f"。{est['note']}" if est.get("note") else "")
                 if flag == "keep_quotes":
                     add(f"{name} {'保留' if new else '丢弃'}引用转推", once=once,
                         detail="引用转推无法在 X 那边排除，读取照样收费；这个开关决定存不存" + history)

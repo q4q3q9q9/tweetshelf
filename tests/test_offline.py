@@ -1718,7 +1718,7 @@ old_ids = list(range(30249, 29999, -1))           # 250 bookmarks, newest first
 added_ids = list(range(30304, 30299, -1))         # 5 bookmarked after the interrupted import
 BM_ORDER = "SELECT tweet_id FROM bookmarks ORDER BY seq DESC"
 
-# ---- C1 first bookmark import: an expired cursor -> read again from the newest page ---------
+# ---- K1 first bookmark import: an expired cursor -> read again from the newest page ---------
 c1 = fresh_db("c1")
 try:
     sync.sync_bookmarks(ListCli(old_ids, fail_tok="t100"), c1, cfg)
@@ -1772,7 +1772,7 @@ except XApiError as e:
     check("K1 another 400 is reported, not treated as an expired cursor",
           e.status == 400 and keep["token"] == "t100" and len(lc1c.calls) == 1)
 
-# ---- C2 likes / my posts: an expired cursor while resuming the first read ------------------
+# ---- K2 likes / my posts: an expired cursor while resuming the first read ------------------
 orig_missing = setup_mod.missing_scopes
 setup_mod.missing_scopes = lambda cfg_: set()
 for kind_, job_ in (("like", "likes"), ("mine", "mine")):
@@ -1801,7 +1801,7 @@ for kind_, job_ in (("like", "likes"), ("mine", "mine")):
               get_meta(c2b, f"{job_}_backfill_done") != "1" and get_meta(c2b, f"{job_}_resume") is None)
 setup_mod.missing_scopes = orig_missing
 
-# ---- C3 a quoted post paid for before an interruption is not looked up again ---------------
+# ---- K3 a quoted post paid for before an interruption is not looked up again ---------------
 c3 = fresh_db("c3")
 
 
@@ -1835,7 +1835,7 @@ check("K3 resume reuses the stashed quoted post: one lookup, both stored, nothin
       rc3.ref_calls == 1 and c3.execute("SELECT COUNT(*) FROM tweets WHERE tweet_id IN ('5001','5002')").fetchone()[0] == 2
       and c3.execute("SELECT COUNT(*) FROM pending_payloads").fetchone()[0] == 0, rc3.ref_calls)
 
-# ---- C5 "last N" counts posts the settings keep --------------------------------------------
+# ---- K5 "last N" counts posts the settings keep --------------------------------------------
 
 
 class QuoteTimeline(TimelineCli):
@@ -1873,17 +1873,76 @@ def last_n_case(uid, n, kinds, runs):
 
 ids5, st5, w5, _ = last_n_case("51", 1, "qo", [None])
 check("K5 quotes off + last 1: the original under a quote is stored",
-      st5 == {ids5[1]} and w5["backfill_done"] == 1 and w5["backfill_progress"] == 1, (st5, ids5))
+      st5 == {ids5[1]} and w5["backfill_done"] == 1 and w5["backfill_kept"] == 1 and w5["backfill_progress"] == 2, (st5, ids5))
 ids5, st5, w5, _ = last_n_case("52", 1, "qqoo", [None])
 check("K5 a page that is all filtered keeps paging", st5 == {ids5[2]} and w5["backfill_done"] == 1, st5)
-# interrupted after the first backfill page (call 1 = newer-than-start check, call 2 = page 1)
+# interrupted after two backfill pages (q o | q q), then resumed
 ids5, st5, w5, low5 = last_n_case("53", 2, "qoqqoo", [2, None])
 check("K5 interrupted 'last 2' resumes below what it read and stops at the 2nd kept post",
-      st5 == {ids5[1], ids5[4]} and w5["backfill_done"] == 1 and w5["backfill_progress"] == 2, (st5, ids5))
+      st5 == {ids5[1], ids5[4]} and w5["backfill_done"] == 1 and w5["backfill_kept"] == 2, (st5, ids5))
 check("K5 coverage ends at the last post checked (older ones stay unread for a larger N)",
       low5 == ids5[4], (low5, ids5))
 
-# ---- C4 a budget halt in the paid part still downloads media of posts already stored -------
+# ---- K6 two expired cursors in a row keep X's order (bookmarks, likes, my posts) -----------
+many_new = list(range(30549, 30399, -1))           # 150 new items: more than one page
+want6 = [str(i) for i in many_new + old_ids]
+setup_mod.missing_scopes = lambda cfg_: set()
+for prefix_, kind_ in (("bookmarks", None), ("likes", "like"), ("mine", "mine")):
+    c6 = fresh_db(f"c6{prefix_}")
+
+    def run6(cli_, c_=c6, kind_=kind_):
+        try:
+            return (sync.sync_bookmarks(cli_, c_, cfg) if kind_ is None
+                    else owned_mod.sync_owned(cli_, c_, cfg, kind_))
+        except BudgetHalt:
+            return None
+    run6(ListCli(old_ids, prefix=prefix_, fail_tok="t100"))                      # first read stops
+    run6(ListCli(many_new + old_ids, prefix=prefix_, pfx="s", fail_tok="s100"))  # re-read stops too
+    r6 = run6(ListCli(many_new + old_ids, prefix=prefix_, pfx="u"))               # cursor expired again
+    sql6 = (BM_ORDER if kind_ is None else
+            f"SELECT tweet_id FROM owned_items WHERE kind='{kind_}' ORDER BY seq DESC")
+    got6 = order(c6, sql6)
+    done6 = get_meta(c6, "bookmarks_backfill_done" if kind_ is None else f"{prefix_}_backfill_done")
+    check(f"K6 {prefix_}: two expired cursors in a row: complete, X's order, no duplicates",
+          got6 == want6 and done6 == "1" and r6 and r6.get("reread"),
+          (len(got6), next((k for k, (a, b) in enumerate(zip(got6, want6)) if a != b), None)))
+setup_mod.missing_scopes = orig_missing
+
+# ---- K7 "last N" from an older version (progress counted filtered quotes too) --------------
+with tx(conn):
+    upsert_user(conn, {"id": "54", "username": "u54", "name": "54"})
+watch.add_watch(conn, "54", "count", 3, quotes=False)
+start7 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='54'").fetchone()[0])
+ids7 = [start7 - (k + 1) * 1000 for k in range(6)]               # q q o o o o, newest first
+try:
+    watch.sync_user(QuoteTimeline(ids7, ids7[:2], "54", page=2, fail_after_pages=1), conn, cfg, "54")
+except BudgetHalt:
+    pass
+# what the older version left after reading the page of 2 quotes: progress 2, no kept counter
+check("K7 setup: one page of quotes read, nothing kept",
+      conn.execute("SELECT backfill_progress, backfill_kept FROM watch_users WHERE user_id='54'").fetchone()[:] == (2, 0))
+conn.execute("UPDATE watch_users SET backfill_kept=NULL WHERE user_id='54'")
+tl7 = QuoteTimeline(ids7, ids7[:2], "54", page=2)
+watch.sync_user(tl7, conn, cfg, "54")
+st7 = {int(r[0]) for r in conn.execute("SELECT tweet_id FROM tweets WHERE author_id='54'")}
+w7 = conn.execute("SELECT * FROM watch_users WHERE user_id='54'").fetchone()
+check("K7 upgraded 'last 3' still stores 3 kept posts, without re-reading the quotes",
+      st7 == set(ids7[2:5]) and w7["backfill_done"] == 1 and w7["backfill_kept"] == 3 and w7["backfill_progress"] == 5
+      and all(int(c.get("until_id", 0)) <= ids7[1] for c in tl7.calls if "since_id" not in c), (st7, dict(w7)))
+
+# ---- K8 the "last N" estimate says skipped quotes are billed too ---------------------------
+e_on = watch.estimate(cfg, {"tweet_count": 5000}, "count", 1)
+e_off = watch.estimate(cfg, {"tweet_count": 5000}, "count", 1, quotes=False)
+check("K8 quotes off: estimate is bounded by the timeline (3200) and explains why",
+      e_on["max_posts"] == 5 and "note" not in e_on and e_off["max_posts"] == 3200
+      and "引用" in e_off["note"] and e_off["max_usd"] > e_on["max_usd"], e_off)
+r8 = lan.post("/api/watch/estimate", json={"user_id": "54", "mode": "count", "value": 2, "quotes": False}).json()
+check("K8 the web estimate passes the quotes setting", "note" in r8 and r8["keep_posts"] == 2, r8)
+watch.add_watch(conn, "54", "count", 5, quotes=False)
+ch8 = watch.backfill_change(cfg, conn, "54", "count", 9)
+check("K8 changing 'last N' with quotes off carries the note", "引用" in ch8.get("note", ""), ch8)
+
+# ---- K4 a budget halt in the paid part still downloads media of posts already stored -------
 from xbackup import jobs as jobs_mod  # noqa: E402
 
 

@@ -30,9 +30,10 @@ def sync_owned(cli: XClient, conn, cfg, kind: str) -> dict:
     backfill = get_meta(conn, done_key) != "1"
     totals = {"pages": 0, "seen": 0, "new": 0}
 
-    def run_pass(token, next_seq, streak, label, tail=True):
-        # tail=False: a first read that starts at the newest page. Items above the first stored
-        # one (e.g. from the archive) are newer: numbered above it; below it, under the stored.
+    def run_pass(token, next_seq, streak, label):
+        # First read: an item not stored yet is numbered just below the stored one right above
+        # it in X's list (or above everything at the top), so passes that start again at the
+        # newest page -- also after an earlier re-read stopped part-way -- keep X's order.
         while True:
             params = {**TWEET_PARAMS, "max_results": 100}
             if kind == "mine":
@@ -47,15 +48,11 @@ def sync_owned(cli: XClient, conn, cfg, kind: str) -> dict:
                 totals["seen"] += 1
                 if conn.execute("SELECT 1 FROM ignored_tweets WHERE tweet_id=?", (t["id"],)).fetchone():
                     continue
-                known = conn.execute("SELECT pending FROM owned_items WHERE kind=? AND tweet_id=?",
+                known = conn.execute("SELECT pending, seq FROM owned_items WHERE kind=? AND tweet_id=?",
                                      (kind, t["id"])).fetchone()
                 if known is not None:
-                    if backfill and not tail:
-                        tail = True
-                        low = conn.execute("SELECT MIN(seq) FROM owned_items WHERE kind=? AND seq IS NOT NULL",
-                                           (kind,)).fetchone()[0]
-                        if low is not None:
-                            next_seq = min(next_seq, low - 1)
+                    if backfill and known["seq"] is not None:
+                        next_seq = known["seq"] - 1
                     if known["pending"]:          # written by an unfinished run: not a reason to stop
                         streak = 0
                     elif not backfill:
@@ -68,7 +65,7 @@ def sync_owned(cli: XClient, conn, cfg, kind: str) -> dict:
                 plan.append([t["id"], next_seq, not backfill])
                 next_seq -= 1
             done = stop or not nxt
-            state = None if done else json.dumps({"token": nxt, "next_seq": next_seq, "streak": streak, "tail": tail})
+            state = None if done else json.dumps({"token": nxt, "next_seq": next_seq, "streak": streak})
 
             def progress(c, state=state, done=done):
                 set_meta(c, resume_key, state)
@@ -86,7 +83,7 @@ def sync_owned(cli: XClient, conn, cfg, kind: str) -> dict:
     if saved:
         s = json.loads(saved)
         try:
-            run_pass(s["token"], s["next_seq"], s.get("streak", 0), "resume", tail=s.get("tail", True))
+            run_pass(s["token"], s["next_seq"], s.get("streak", 0), "resume")
         except CursorRejected:
             # the saved cursor expired: this run reads again from the newest page (once); what
             # is stored keeps its order, pages already received are billed again
@@ -96,7 +93,7 @@ def sync_owned(cli: XClient, conn, cfg, kind: str) -> dict:
             saved = None
     if backfill and not saved:
         top = conn.execute("SELECT COALESCE(MAX(seq),0) FROM owned_items WHERE kind=?", (kind,)).fetchone()[0]
-        run_pass(None, top + SEQ_SPAN, 0, "reread" if totals.get("reread") else "import", tail=False)
+        run_pass(None, top + SEQ_SPAN, 0, "reread" if totals.get("reread") else "import")
     elif not backfill:
         top = conn.execute("SELECT COALESCE(MAX(seq),0) FROM owned_items WHERE kind=?", (kind,)).fetchone()[0]
         run_pass(None, top + SEQ_SPAN, 0, "new")

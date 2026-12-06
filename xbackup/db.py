@@ -53,6 +53,8 @@ _ADDED = [
     ("pending_payloads", "progress", "TEXT"),
     ("api_calls", "owner", "TEXT"), ("api_calls", "stage", "TEXT"),
     ("watch_users", "backfill_progress", "INTEGER NOT NULL DEFAULT 0"),
+    # posts the backfill kept (the account's settings); NULL = counted by an older version
+    ("watch_users", "backfill_kept", "INTEGER"),
 ]
 
 

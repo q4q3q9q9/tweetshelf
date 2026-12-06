@@ -129,9 +129,9 @@ def _backfill_cursor(conn, raw: str | None) -> dict | None:
         return None
     if raw.startswith("{"):
         s = json.loads(raw)
-        return {"token": s["token"], "next_seq": s["next_seq"], "tail": s.get("tail", True)}
+        return {"token": s["token"], "next_seq": s["next_seq"]}
     low = conn.execute("SELECT MIN(seq) FROM bookmarks WHERE origin='backfill'").fetchone()[0]
-    return {"token": raw, "next_seq": (low - 1) if low is not None else SEQ_SPAN, "tail": True}
+    return {"token": raw, "next_seq": (low - 1) if low is not None else SEQ_SPAN}
 
 
 def sync_bookmarks(cli: XClient, conn, cfg) -> dict:
@@ -152,10 +152,10 @@ def sync_bookmarks(cli: XClient, conn, cfg) -> dict:
     totals = {"pages": 0, "seen": 0, "new": 0}
     newest = None
 
-    def run_pass(token, next_seq, streak, size, label, tail=True):
-        # tail=False: a first-import pass that starts at the newest page. Bookmarks above the
-        # first already-stored one were added since (newer than everything stored): they are
-        # numbered above it; from the first stored one on, numbering continues below the stored.
+    def run_pass(token, next_seq, streak, size, label):
+        # First import: a bookmark not stored yet is numbered just below the stored one right
+        # above it in X's list (or above everything at the top), so a pass that starts again at
+        # the newest page -- even after an earlier re-read stopped part-way -- keeps X's order.
         nonlocal newest
         while True:
             params = {**TWEET_PARAMS, "max_results": size}
@@ -177,10 +177,8 @@ def sync_bookmarks(cli: XClient, conn, cfg) -> dict:
                     next_seq = min(next_seq, known["seq"] - 1)
                     continue
                 if known is not None and known["seq"] is not None:
-                    if backfill and not tail:
-                        tail = True
-                        low = conn.execute("SELECT MIN(seq) FROM bookmarks WHERE seq IS NOT NULL").fetchone()[0]
-                        next_seq = min(next_seq, low - 1)
+                    if backfill:
+                        next_seq = known["seq"] - 1
                     streak += 1
                     if not backfill and streak >= stop_after:
                         stop = True
@@ -191,8 +189,7 @@ def sync_bookmarks(cli: XClient, conn, cfg) -> dict:
                     plan.append([t["id"], next_seq, not backfill])
                     next_seq -= 1
             done = stop or not nxt
-            saved_state = None if done else json.dumps({"token": nxt, "next_seq": next_seq, "streak": streak,
-                                                        "tail": tail})
+            saved_state = None if done else json.dumps({"token": nxt, "next_seq": next_seq, "streak": streak})
 
             def progress(c):
                 if backfill:
@@ -218,7 +215,7 @@ def sync_bookmarks(cli: XClient, conn, cfg) -> dict:
             first = bcfg["backfill_page_size"]
             if saved:
                 try:
-                    run_pass(saved["token"], saved["next_seq"], 0, first, "import", tail=saved["tail"])
+                    run_pass(saved["token"], saved["next_seq"], 0, first, "import")
                 except CursorRejected:
                     # the saved cursor expired: read again from the newest page, once. Pages
                     # already received are billed again; stored bookmarks keep their order.
@@ -229,8 +226,7 @@ def sync_bookmarks(cli: XClient, conn, cfg) -> dict:
                     saved = None
             if not saved:
                 top = conn.execute("SELECT COALESCE(MAX(seq),0) FROM bookmarks").fetchone()[0]
-                run_pass(None, top + SEQ_SPAN, 0, first, "reread" if totals.get("reread") else "import",
-                         tail=False)
+                run_pass(None, top + SEQ_SPAN, 0, first, "reread" if totals.get("reread") else "import")
         else:
             first = bcfg["first_page_size"] or auto_page_size(conn, stop_after)
             saved = get_meta(conn, "bookmarks_inc_resume")

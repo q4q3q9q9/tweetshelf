@@ -90,7 +90,7 @@ def resolve_target(cli: XClient, conn, target: str, before_paid=None) -> dict:
     return dict(row)
 
 
-def estimate(cfg, user: dict, mode: str, value: int | None, conn=None) -> dict:
+def estimate(cfg, user: dict, mode: str, value: int | None, conn=None, *, quotes: bool = True) -> dict:
     """Cost of the initial backfill: an upper bound on the number of posts, priced with the
     average media per post seen in this archive (1 until there is history). Authors and quoted
     posts that are not stored yet are looked up on top of this."""
@@ -113,7 +113,15 @@ def estimate(cfg, user: dict, mode: str, value: int | None, conn=None) -> dict:
         n = min(tc, 3200) if tc else 3200     # unknown rate; the bound is the API limit
     else:
         raise ValueError(mode)
-    return {"max_posts": n, "max_usd": round(n * price, 3), "avg_media": round(avg_media, 2)}
+    out = {"max_posts": n, "max_usd": round(n * price, 3), "avg_media": round(avg_media, 2)}
+    if mode == "count" and not quotes:
+        # quotes cannot be excluded on X's side: "last N" reads (and pays for) the quotes it
+        # skips until N others are kept, up to the end of the timeline
+        cap = max(n, min(tc, TIMELINE_LIMIT["all-max"]) if tc else TIMELINE_LIMIT["all-max"])
+        out.update(max_posts=cap, max_usd=round(cap * price, 3), keep_posts=value,
+                   note=(f"没勾选「保留引用转推」：跳过的引用 X 照样计费，会一直往前读到存够 {value} 条为止。"
+                         f"费用取决于 TA 发引用的多少，最坏要读到 {cap} 条"))
+    return out
 
 
 def filters_key(retweets, replies, quotes) -> str:
@@ -187,7 +195,7 @@ def switch_filters(conn, uid: str, old_key: str | None, new_key: str) -> dict:
             if hi > new_top:
                 _add_coverage(conn, uid, str(lo), str(hi), key=new_key)
     if refetch:
-        conn.execute("UPDATE watch_users SET backfill_done=0, backfill_progress=0 WHERE user_id=?", (uid,))
+        conn.execute("UPDATE watch_users SET backfill_done=0, backfill_progress=0, backfill_kept=0 WHERE user_id=?", (uid,))
     log.info(kv("watch.filters_switched", user_id=uid, old=old_key, new=new_key, history_refetch=refetch))
     return {"switched": True, "history_refetch": refetch}
 
@@ -214,8 +222,12 @@ def add_watch(conn, user_id: str, mode: str, value: int | None, *, retweets=Fals
                ON CONFLICT(user_id) DO UPDATE SET enabled=1, include_retweets=excluded.include_retweets,
                include_replies=excluded.include_replies, keep_quotes=excluded.keep_quotes,
                backfill_mode=excluded.backfill_mode, backfill_value=excluded.backfill_value,
-               backfill_done=0, backfill_progress=0""",
+               backfill_done=0, backfill_progress=0, backfill_kept=0""",
             (user_id, int(retweets), int(replies), int(quotes), now(), mode, value),
+        )
+        conn.execute(
+            "UPDATE watch_users SET backfill_kept=0 WHERE user_id=? AND backfill_kept IS NULL AND backfill_progress=0",
+            (user_id,),
         )
         # Fix the starting point now: everything posted after this moment is fetched by the first
         # sync, however much later it runs. Re-adding an account keeps its existing coverage.
@@ -229,6 +241,26 @@ def add_watch(conn, user_id: str, mode: str, value: int | None, *, retweets=Fals
                 replies=replies, quotes=quotes))
 
 
+def backfill_kept(conn, w, save: bool = False) -> int:
+    """Posts the backfill has kept so far. Versions before backfill_kept counted every post read
+    (filtered quotes too) in backfill_progress; for those the count is taken from what is
+    stored below the account's start point, never more than was read."""
+    if w["backfill_kept"] is not None:
+        return int(w["backfill_kept"])
+    read = int(w["backfill_progress"] or 0)
+    n = 0
+    if read:
+        start = int(snowflake_at(datetime.fromisoformat(w["added_at"].replace("Z", "+00:00"))))
+        n = conn.execute(
+            """SELECT COUNT(*) FROM tweets t JOIN tweet_sources s ON s.tweet_id=t.tweet_id AND s.source='user'
+               WHERE t.author_id=? AND CAST(t.tweet_id AS INTEGER) < ?""", (w["user_id"], start)).fetchone()[0]
+    n = min(n, read)
+    if save:                                   # outside a transaction (sync_user)
+        with tx(conn):
+            conn.execute("UPDATE watch_users SET backfill_kept=? WHERE user_id=?", (n, w["user_id"]))
+    return n
+
+
 def backfill_change(cfg, conn, uid: str, mode: str, value: int | None) -> dict:
     """What switching an archived account to another backfill mode would still read. Coverage
     already stored stays valid: the next run only continues below the oldest post fetched so
@@ -238,6 +270,7 @@ def backfill_change(cfg, conn, uid: str, mode: str, value: int | None) -> dict:
     if not w or not u:
         raise ValueError("not an archived account")
     progress = int(w["backfill_progress"] or 0)
+    kept = backfill_kept(conn, w)
     reached = conn.execute("SELECT MAX(complete_to_start) FROM user_coverage WHERE user_id=? AND filters=?",
                            (uid, _wkey(w))).fetchone()[0] or 0
     base = {"progress": progress, "max_posts": 0, "max_usd": 0.0, "covered": False}
@@ -248,12 +281,13 @@ def backfill_change(cfg, conn, uid: str, mode: str, value: int | None) -> dict:
     if mode in COMPLETE_LEVEL and reaches_account_start(conn, uid):
         return {**base, "covered": True}         # history already goes back to the account's start
     if mode == "count":
-        left = max(0, int(value or 0) - progress)
+        left = max(0, int(value or 0) - kept)
         if not left:
             return {**base, "covered": True}
-        est = estimate(cfg, dict(u), "count", left, conn)
-        return {**base, "max_posts": est["max_posts"], "max_usd": est["max_usd"]}
-    est = estimate(cfg, dict(u), mode, value, conn)
+        est = estimate(cfg, dict(u), "count", left, conn, quotes=bool(w["keep_quotes"]))
+        return {**base, "max_posts": est["max_posts"], "max_usd": est["max_usd"],
+                **({"note": est["note"]} if est.get("note") else {})}
+    est = estimate(cfg, dict(u), mode, value, conn, quotes=bool(w["keep_quotes"]))
     n = max(0, est["max_posts"] - progress) if est["max_posts"] else 0
     per = est["max_usd"] / est["max_posts"] if est["max_posts"] else 0.0
     return {**base, "max_posts": n, "max_usd": round(n * per, 3)}
@@ -335,7 +369,7 @@ def _page_loop(cli, conn, w, params: dict, upper: str, label: str, *, since: str
     re-reading (and re-paying for) what was already saved.
 
     max_posts ("last N"): N counts posts the account's settings keep, not posts read; pages
-    are read until N are kept or X has no more. Progress counts kept posts too."""
+    are read until N are kept or X has no more."""
     uid = w["user_id"]
     token, returned, kept, dropped, pages = None, 0, 0, 0, 0
     reached_end = False
@@ -389,8 +423,10 @@ def _page_loop(cli, conn, w, params: dict, upper: str, label: str, *, since: str
             elif end and backfill and "start_time" not in params and not max_posts:
                 _add_coverage(c, uid, upper, upper, complete=level, key=key)
             if backfill:
-                c.execute("UPDATE watch_users SET backfill_progress=COALESCE(backfill_progress,0)+? WHERE user_id=?",
-                          (len(keep["data"]) if max_posts else len(data), uid))
+                # progress = posts read (billed); kept = posts the settings keep ("last N")
+                c.execute("""UPDATE watch_users SET backfill_progress=COALESCE(backfill_progress,0)+?,
+                             backfill_kept=COALESCE(backfill_kept,0)+? WHERE user_id=?""",
+                          (len(data), len(keep["data"]), uid))
         pid = stash(conn, keep, "user", uid, also=progress)
         from .sync import finish_payload
         finish_payload(cli, conn, pid)
@@ -497,7 +533,7 @@ def sync_user(cli: XClient, conn, cfg, uid: str) -> dict:
             p["exclude"] = bex
         max_posts = None
         if mode == "count":
-            max_posts = max(0, int(w["backfill_value"] or 0) - int(w["backfill_progress"] or 0))
+            max_posts = max(0, int(w["backfill_value"] or 0) - backfill_kept(conn, w, save=True))
         elif mode == "months":
             start = datetime.fromisoformat(w["added_at"].replace("Z", "+00:00")) - timedelta(days=30 * int(w["backfill_value"] or 1))
             p["start_time"] = start.strftime("%Y-%m-%dT%H:%M:%SZ")
