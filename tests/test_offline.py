@@ -1849,7 +1849,15 @@ class QuoteTimeline(TimelineCli):
             t["author_id"] = self.uid
             if int(t["id"]) in self.quotes:
                 t["referenced_tweets"] = [{"type": "quoted", "id": "1"}]
+        if endpoint and path.endswith("/tweets"):        # the request log, as XClient writes it
+            log_request(self.uid, endpoint, params.get("until_id"), len(r.get("data") or []))
         return r
+
+
+def log_request(uid, endpoint, until, items):
+    conn.execute("""INSERT INTO api_calls(called_at, job_key, endpoint, http_status, items_returned, params_json)
+                    VALUES(datetime('now'), ?, ?, 200, ?, ?)""",
+                 (f"user:{uid}", endpoint, items, json.dumps({"until_id": str(until)} if until else {})))
 
 
 def last_n_case(uid, n, kinds, runs):
@@ -2052,6 +2060,7 @@ w13 = conn.execute("SELECT * FROM watch_users WHERE user_id='72'").fetchone()
 start13 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='72'").fetchone()[0])
 pid13 = stash_(conn, {"data": [tweet(id13, "72")]}, "user", "72", also=lambda c: watch._add_coverage(
     c, "72", str(id13), str(start13), key=watch._wkey(w13)))         # the old run's page and its coverage
+log_request("72", "users/tweets:backfill-count", start13, 1)
 sync.finish_payload(tl12, conn, pid13)
 conn.execute("UPDATE watch_users SET backfill_progress=1, backfill_done=1, backfill_kept=NULL WHERE user_id='72'")
 connect(cfg.db_path).close()
@@ -2069,6 +2078,7 @@ start14 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='73'
 pid14 = stash_(conn, {"data": [tweet(i, "73") for i in ids14[:4]]}, "user", "73", also=lambda c: (
     watch._add_coverage(c, "73", str(ids14[3]), str(start14), key=watch._wkey(w14)),
     c.execute("UPDATE watch_users SET backfill_progress=4 WHERE user_id='73'")))
+log_request("73", "users/tweets:backfill-count", start14, 4)
 # 82eaa79 counted 0 (stash skipped); a 'last 1' that had simply ended was flagged as short
 conn.execute("UPDATE watch_users SET backfill_kept=0 WHERE user_id='73'")
 conn.execute("UPDATE watch_users SET backfill_check=1 WHERE user_id='72'")
@@ -2212,13 +2222,57 @@ live20, up20, n20, _ = widened_backfill("82", quotes_after=False, replies_after=
 check("K20 same with quotes skipped (count from the old filters' end): 3 kept stay 3, 8 originals stored",
       live20 == 3 and up20 == 3 and n20 == 8, (live20, up20, n20))
 
-w21 = conn.execute("SELECT * FROM watch_users WHERE user_id='82'").fetchone()
-o21 = watch._backfill_origin(conn, w21) + 7000
-conn.execute("""INSERT INTO api_calls(called_at, job_key, endpoint, http_status, params_json)
-                VALUES(datetime('now'), 'user:82', 'users/tweets:backfill-count', 200, ?)""",
-             (json.dumps({"until_id": str(o21), "max_results": 5}),))
-check("K21 the backfill start is read from the request log when it is there",
-      watch._backfill_origin(conn, w21) == o21)
+w21 = dict(conn.execute("SELECT * FROM watch_users WHERE user_id='82'").fetchone())
+for k_, (until_, items_) in enumerate([(900_000, 5), (800_000, 5), (700_000, 4), (600_000, 4)]):
+    log_request("82x", "users/tweets:backfill-count", until_, items_)
+w21["user_id"] = "82x"
+check("K21 the batch start is where the last requests add up to what it read",
+      watch._batch_origin(conn, w21, 8) == 700_000 and watch._batch_origin(conn, w21, 9) == 800_000
+      and watch._batch_origin(conn, w21, 99) is None)
+
+# ---- K22 / K23 release database: account re-added for a second "last N" batch -------------
+def readded_batch(uid, drop_log=False):
+    with tx(conn):
+        upsert_user(conn, {"id": uid, "username": f"u{uid}", "name": uid})
+    watch.add_watch(conn, uid, "count", 4, quotes=False)
+    ids_ = older_ids(uid, 20)                                   # o o o o | q o q o | o x 12
+    quotes_ = [ids_[4], ids_[6]]
+    watch.sync_user(QuoteTimeline(ids_, quotes_, uid, page=4), conn, cfg, uid)       # batch 1: 4 originals
+    watch.add_watch(conn, uid, "count", 8, quotes=False)                             # re-added: batch 2
+    try:
+        watch.sync_user(QuoteTimeline(ids_, quotes_, uid, page=4, fail_after_pages=1), conn, cfg, uid)
+    except BudgetHalt:
+        pass
+    live = conn.execute("SELECT backfill_kept FROM watch_users WHERE user_id=?", (uid,)).fetchone()[0]
+    conn.execute("UPDATE watch_users SET backfill_kept=NULL WHERE user_id=?", (uid,))   # as from 54441eb
+    if drop_log:
+        conn.execute("DELETE FROM api_calls WHERE job_key=?", (f"user:{uid}",))
+    connect(cfg.db_path).close()
+    return ids_, quotes_, live
+
+
+ids22, q22, live22 = readded_batch("84")
+w22 = conn.execute("SELECT * FROM watch_users WHERE user_id='84'").fetchone()
+watch.sync_user(QuoteTimeline(ids22, q22, "84", page=4), conn, cfg, "84")
+n22 = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id='84'").fetchone()[0]
+check("K22 re-added account: only this batch counts (2), so batch 2 still stores 8 (12 in all)",
+      live22 == 2 and w22["backfill_kept"] == 2 and w22["backfill_check"] == 0 and n22 == 12,
+      (live22, w22["backfill_kept"], n22))
+
+ids23, q23, _ = readded_batch("85", drop_log=True)
+w23 = conn.execute("SELECT * FROM watch_users WHERE user_id='85'").fetchone()
+tl23 = QuoteTimeline(ids23, q23, "85", page=4)
+r23 = watch.sync_user(tl23, conn, cfg, "85")
+listed23 = next(x for x in lan.get("/api/watch").json() if x["user_id"] == "85")
+check("K23 no request log to tell the batch apart: the backfill pauses and asks, nothing is read",
+      w23["backfill_check"] == 1 and w23["backfill_done"] == 0 and r23.get("backfill") == {"paused": "needs confirmation"}
+      and not [c for c in tl23.calls if "since_id" not in c] and listed23["backfill_check"] == 1, (dict(w23), r23))
+ch23 = watch.backfill_change(cfg, conn, "85", "count", 8)
+watch.set_backfill(conn, "85", "count", 8)
+watch.sync_user(QuoteTimeline(ids23, q23, "85", page=4), conn, cfg, "85")
+n23 = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id='85'").fetchone()[0]
+check("K23 after the user confirms (cost shown first), it stores 8 more as the page said",
+      not ch23["covered"] and ch23["max_usd"] > 0 and n23 == 4 + 2 + 8, (ch23, n23))
 
 # ---- K4 a budget halt in the paid part still downloads media of posts already stored -------
 from xbackup import jobs as jobs_mod  # noqa: E402

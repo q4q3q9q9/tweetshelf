@@ -238,62 +238,65 @@ def add_watch(conn, user_id: str, mode: str, value: int | None, *, retweets=Fals
                 replies=replies, quotes=quotes))
 
 
-def _backfill_origin(conn, w) -> int:
-    """Newest end (exclusive) of the account's current backfill. Usually the moment it was added;
-    after its filters were widened (history read again) it is where the old filters last synced.
-    Taken from the request log (every backfill request carries until_id), else from coverage."""
-    uid = w["user_id"]
-    origin = int(snowflake_at(datetime.fromisoformat(w["added_at"].replace("Z", "+00:00"))))
-    logged = conn.execute(
-        """SELECT MAX(CAST(json_extract(params_json, '$.until_id') AS INTEGER)) FROM api_calls
-           WHERE job_key=? AND endpoint LIKE '%:backfill-%' AND http_status=200""", (f"user:{uid}",)).fetchone()[0]
-    if logged:
-        return max(origin, int(logged))
-    key = _wkey(w)
-    for r in conn.execute("""SELECT filters, MAX(CAST(to_id AS INTEGER)) AS top FROM user_coverage
-                             WHERE user_id=? AND filters<>? GROUP BY filters""", (uid, key)).fetchall():
-        if not covers(r["filters"], key):        # filters that kept less: the backfill restarted from their end
-            origin = max(origin, int(r["top"]))
-    return origin
+def _batch_origin(conn, w, read: int) -> int | None:
+    """Newest end (exclusive) of the account's current backfill batch, from the request log.
+    The batch made the last requests and read exactly `read` posts since it began (re-adding an
+    account or widening its filters starts a new batch at 0), so walking the backfill requests
+    back from the newest until they add up to `read` reaches its first request, whose until_id
+    is where it began. None when the log does not go back that far."""
+    total = 0
+    for r in conn.execute(
+            """SELECT items_returned, json_extract(params_json, '$.until_id') AS until FROM api_calls
+               WHERE job_key=? AND endpoint LIKE '%:backfill-%' AND http_status=200 ORDER BY id DESC""",
+            (f"user:{w['user_id']}",)):
+        total += int(r["items_returned"] or 0)
+        if total >= read:
+            return int(r["until"]) if r["until"] else None
+    return None
 
 
-def legacy_kept(conn, w) -> int:
+def legacy_kept(conn, w) -> int | None:
     """Versions before backfill_kept counted every post read in backfill_progress, filtered
-    quotes too. Recover how many of them the current backfill kept:
+    quotes too. Recover how many of them the current backfill batch kept; None if that cannot
+    be told (the caller then asks the user instead of guessing).
 
     * quotes kept: nothing was dropped locally (retweets / replies are excluded on X's side), so
       every post read was kept -- except stashed ones deleted since (replay skips them).
     * quotes skipped: count the posts stored or stashed between the bottom of the coverage and
-      the backfill's start that the current settings keep (quotes stored while quotes were kept
-      do not count), deleted ones excluded, never more than was read."""
+      the batch's start (from the request log) that the current settings keep, deleted ones
+      excluded, never more than was read."""
     import json
     read = int(w["backfill_progress"] or 0)
     if not read:
         return 0
     uid = w["user_id"]
-    origin = _backfill_origin(conn, w)
-    stashed, deleted = set(), 0
+    stashed, deleted = [], 0
     for r in conn.execute("SELECT payload FROM pending_payloads WHERE source='user' AND source_ref=?", (uid,)):
         data = json.loads(r["payload"]).get("data") or []
         for t in (data if isinstance(data, list) else [data]):
-            if not t.get("id") or int(t["id"]) >= origin or t.get("author_id") not in (uid, None):
+            if not t.get("id") or t.get("author_id") not in (uid, None):
                 continue
             if conn.execute("SELECT 1 FROM ignored_tweets WHERE tweet_id=?", (t["id"],)).fetchone():
                 deleted += 1
             elif _keep(t, w):
-                stashed.add(t["id"])
+                stashed.append(t)
     if w["keep_quotes"]:
         return max(0, read - deleted)
+    origin = _batch_origin(conn, w, read)
+    if origin is None:
+        return None
     bottom = conn.execute("SELECT MIN(CAST(from_id AS INTEGER)) FROM user_coverage WHERE user_id=? AND filters=?",
                           (uid, _wkey(w))).fetchone()[0]
-    kept = ("" + ("" if w["keep_quotes"] else " AND t.quoted_id IS NULL")
+    bottom = int(bottom) if bottom is not None else 0
+    kept = (" AND t.quoted_id IS NULL"
             + ("" if w["include_retweets"] else " AND t.retweeted_id IS NULL")
             + ("" if w["include_replies"] else " AND t.reply_to_id IS NULL"))
     ids = {r[0] for r in conn.execute(
         """SELECT t.tweet_id FROM tweets t JOIN tweet_sources s ON s.tweet_id=t.tweet_id AND s.source='user'
            WHERE t.author_id=? AND CAST(t.tweet_id AS INTEGER) < ? AND CAST(t.tweet_id AS INTEGER) >= ?""" + kept,
-        (uid, origin, int(bottom) if bottom is not None else 0))}
-    return min(len(ids | stashed), read)
+        (uid, origin, bottom))}
+    ids |= {t["id"] for t in stashed if bottom <= int(t["id"]) < origin}
+    return min(len(ids), read)
 
 
 def backfill_kept(conn, w, save: bool = False) -> int:
@@ -301,7 +304,7 @@ def backfill_kept(conn, w, save: bool = False) -> int:
     written by an older version while this one was running)."""
     if w["backfill_kept"] is not None:
         return int(w["backfill_kept"])
-    n = legacy_kept(conn, w)
+    n = legacy_kept(conn, w) or 0
     if save:                                   # outside a transaction (sync_user)
         with tx(conn):
             conn.execute("UPDATE watch_users SET backfill_kept=? WHERE user_id=?", (n, w["user_id"]))
@@ -572,7 +575,10 @@ def sync_user(cli: XClient, conn, cfg, uid: str) -> dict:
 
     # 3) one-off backfill below the oldest covered post (resumable: progress is stored per page)
     mode = w["backfill_mode"]
-    if mode and mode != "now" and not w["backfill_done"]:
+    if mode and mode != "now" and not w["backfill_done"] and w["backfill_check"]:
+        # upgraded: how much this backfill had kept could not be told; waits for the user
+        report["backfill"] = {"paused": "needs confirmation"}
+    elif mode and mode != "now" and not w["backfill_done"]:
         p = dict(base)
         bex = _exclude(w, mode)
         p.pop("exclude", None)

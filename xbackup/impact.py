@@ -175,7 +175,7 @@ def preview(cfg, conn, changes: dict) -> dict:
             val = int(val) if mode in ("count", "months") and val else None
             ch = backfill_change(cfg, conn, uid, mode, val)
             same = w["backfill_mode"] == mode and (w["backfill_value"] or None) == val
-            if same and (ch["covered"] or not w["backfill_done"] or mode == "now"):
+            if same and not w["backfill_check"] and (ch["covered"] or not w["backfill_done"] or mode == "now"):
                 continue        # nothing would change (an unfinished one simply continues)
             label = _mode_label(mode, val)
             if mode == "now":

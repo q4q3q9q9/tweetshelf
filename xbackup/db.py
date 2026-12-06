@@ -102,9 +102,16 @@ def _migrate(conn) -> None:
     _unescape_stored_text(conn)
 
 
-def _short(w, kept: int) -> bool:
-    """An older version stopped a "last N" once it had *read* N (skipped quotes included).
-    Reading fewer means X had no more posts: a smaller kept count there is complete."""
+def _short(w, kept: int | None) -> bool:
+    """backfill_check for an upgraded account (the user confirms before anything is read):
+    * a finished "last N" an older version stopped once it had *read* N (skipped quotes
+      included) with fewer kept -- reading fewer than N means X had no more posts: complete;
+    * an unfinished "last N" whose kept count could not be recovered (kept is None; other modes
+      do not use the count)."""
+    if kept is None:
+        if not w["backfill_done"]:
+            return w["backfill_mode"] == "count"
+        kept = -1                       # finished, count unknown: short if the old quota was read
     want = int(w["backfill_value"] or 0)
     return bool(w["backfill_mode"] == "count" and w["backfill_done"] and not w["keep_quotes"]
                 and kept < want and int(w["backfill_progress"] or 0) >= want)
@@ -117,7 +124,7 @@ def _init_backfill_kept(conn, review_build: bool = False) -> None:
     for w in conn.execute("SELECT * FROM watch_users WHERE backfill_kept IS NULL").fetchall():
         n = legacy_kept(conn, w)
         conn.execute("UPDATE watch_users SET backfill_kept=?, backfill_check=? WHERE user_id=?",
-                     (n, int(_short(w, n)), w["user_id"]))
+                     (n or 0, int(_short(w, n)), w["user_id"]))
     if get_meta(conn, "backfill_kept_fix") != "2":
         # once, and only for databases a review-branch build opened (never released): earlier
         # versions of this migration left wrong counts -- stashed pages skipped (stored later or
@@ -129,7 +136,7 @@ def _init_backfill_kept(conn, review_build: bool = False) -> None:
         for w in (conn.execute("SELECT * FROM watch_users").fetchall() if review_build else []):
             n = legacy_kept(conn, w)
             conn.execute("UPDATE watch_users SET backfill_kept=?, backfill_check=? WHERE user_id=?",
-                         (n, int(bool(w["backfill_check"]) and _short(w, n)), w["user_id"]))
+                         (n or 0, int(_short(w, n) and (bool(w["backfill_check"]) or n is None)), w["user_id"]))
         set_meta(conn, "backfill_kept_fix", 2)
 
 

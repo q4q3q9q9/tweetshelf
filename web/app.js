@@ -734,7 +734,9 @@
 
   // "全部 · 省钱" finished with far fewer posts than the account has: most of its recent activity
   // is replies / retweets, which count against X's 800 limit
-  const fewHint = w => w.backfill_check
+  const fewHint = w => w.backfill_check && !w.backfill_done
+    ? `<br><span class="warn-text">升级后无法确定这次回溯已经存了多少条，已暂停。勾选后再应用一次「最近 ${w.backfill_value} 条」继续，会按「还要再存 ${w.backfill_value} 条」计算（可以改小），先显示费用</span>`
+    : w.backfill_check
     ? `<br><span class="warn-text">旧版本少存了：只存了 ${w.backfill_kept || 0} 条（设的是 ${w.backfill_value} 条），跳过的引用被算进去了。勾选后再应用一次「最近 ${w.backfill_value} 条」可以补齐，会先显示费用</span>`
     : w.backfill_mode === "all" && w.backfill_done && w.tweet_count
     && (w.backfill_progress || 0) < Math.min(w.tweet_count, 800) / 2
