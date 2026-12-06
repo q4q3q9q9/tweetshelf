@@ -73,14 +73,17 @@ X API 按返回的资源计费，单价以开发者后台显示的为准。以�
 
 ### Docker（推荐，适合 NAS）
 
-1. 把本仓库放到 NAS 上，修改 `docker-compose.yml`：
+程序已经打包成 Docker 镜像 `ghcr.io/q4q3q9q9/tweetshelf`，有 x86-64（amd64）和 ARM64 两种架构，Docker 会自动选对。镜像由 GitHub Actions 在每次合并到 `main` 后重新构建，构建前会先跑完离线测试。
+
+1. 在 NAS 上新建一个目录，放入本仓库的 `docker-compose.yml`（只需要这一个文件），修改：
    - `ports`：把 `192.168.1.10` 换成**你 NAS 的局域网 IP**。只绑定这个地址，不要写成 `0.0.0.0`，也不要在路由器上做端口转发。
    - `volumes`：把 `/path/on/...` 换成实际目录。数据库（`/data`）建议放在 SSD 上，媒体（`/media`）和备份（`/backup`）可以放在机械硬盘上。
    - 如果所在网络访问不了 X，打开 `XB_PROXY`。
 2. 启动：
    ```bash
-   docker compose up -d --build
+   docker compose up -d
    ```
+   想自己从源码构建：把整个仓库放到 NAS 上，在 `docker-compose.yml` 里注释掉 `image:`、取消注释 `build: .`，然后运行 `docker compose up -d --build`。
 3. 查看网页登录密码。第一次启动时会生成一个密码，只打印在容器日志里：
    ```bash
    docker logs xbackup
@@ -93,7 +96,17 @@ X API 按返回的资源计费，单价以开发者后台显示的为准。以�
 
 > 不需要写 `config.yaml`，常用设置都可以在网页上改。想调更细的参数，可以把 `config.example.yaml` 复制为 `/config/config.yaml`，再按需修改。
 
-更新到新版本：拉取最新代码，再执行一次 `docker compose up -d --build`。数据都在挂载的目录里，不会丢。
+更新到新版本：
+
+```bash
+docker compose pull
+```
+
+```bash
+docker compose up -d
+```
+
+自己构建的话，拉取最新代码后再执行一次 `docker compose up -d --build`。数据都在挂载的目录里，不会丢。
 
 ### 本机直接运行
 
