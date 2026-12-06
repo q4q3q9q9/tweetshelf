@@ -332,7 +332,10 @@ def _page_loop(cli, conn, w, params: dict, upper: str, label: str, *, since: str
     Every page is committed together with the coverage it proves ([page's oldest id, upper]:
     nothing in between can be missing because pages are contiguous) and, for a backfill, the
     progress count. An interrupted run therefore leaves a gap that the next run fills without
-    re-reading (and re-paying for) what was already saved."""
+    re-reading (and re-paying for) what was already saved.
+
+    max_posts ("last N"): N counts posts the account's settings keep, not posts read; pages
+    are read until N are kept or X has no more. Progress counts kept posts too."""
     uid = w["user_id"]
     token, returned, kept, dropped, pages = None, 0, 0, 0, 0
     reached_end = False
@@ -343,7 +346,7 @@ def _page_loop(cli, conn, w, params: dict, upper: str, label: str, *, since: str
         p["until_id"] = upper
         if token:
             p["next_token" if search else "pagination_token"] = token
-        p["max_results"] = max(5, min(100, max_posts - returned)) if max_posts else 100
+        p["max_results"] = max(5, min(100, max_posts - kept)) if max_posts else 100
         if search:
             p["query"] = search
             if pages:
@@ -355,18 +358,26 @@ def _page_loop(cli, conn, w, params: dict, upper: str, label: str, *, since: str
         data = j.get("data") or []
         meta = j.get("meta") or {}
         token = meta.get("next_token")
-        if max_posts and len(data) > max_posts - returned:
-            # the page minimum (5) can exceed what is left of "last N": store exactly N and
-            # treat the rest as not covered (it is older than what we keep)
-            data = data[:max_posts - returned]
-            meta = {**meta, "oldest_id": data[-1]["id"] if data else meta.get("oldest_id")}
-            token = token or "truncated"
-            j = {**j, "data": data}
+        if max_posts:
+            # stop at the post that completes "last N" (counting kept posts only); what follows
+            # it on the page is older and treated as not covered, so a later, larger N reads it
+            left, cut = max_posts - kept, None
+            for i, t in enumerate(data):
+                if _keep(t, w):
+                    left -= 1
+                    if left <= 0:
+                        cut = i + 1
+                        break
+            if cut is not None and cut < len(data):
+                data = data[:cut]
+                meta = {**meta, "oldest_id": data[-1]["id"]}
+                token = token or "truncated"
+                j = {**j, "data": data}
         keep = {**j, "data": [t for t in data if _keep(t, w)]}
         end = not token
         key = _wkey(w)
 
-        def progress(c, data=data, meta=meta, end=end):
+        def progress(c, data=data, meta=meta, end=end, keep=keep):
             # the coverage this page proves (and the backfill count) is committed together with
             # the stored page, before any follow-up lookup can fail
             if data:
@@ -379,7 +390,7 @@ def _page_loop(cli, conn, w, params: dict, upper: str, label: str, *, since: str
                 _add_coverage(c, uid, upper, upper, complete=level, key=key)
             if backfill:
                 c.execute("UPDATE watch_users SET backfill_progress=COALESCE(backfill_progress,0)+? WHERE user_id=?",
-                          (len(data), uid))
+                          (len(keep["data"]) if max_posts else len(data), uid))
         pid = stash(conn, keep, "user", uid, also=progress)
         from .sync import finish_payload
         finish_payload(cli, conn, pid)
@@ -389,7 +400,7 @@ def _page_loop(cli, conn, w, params: dict, upper: str, label: str, *, since: str
         if end:
             reached_end = True
             break
-        if max_posts and returned >= max_posts:
+        if max_posts and kept >= max_posts:
             break
     return {"pages": pages, "returned": returned, "kept": kept, "dropped_local": dropped, "reached_end": reached_end}
 
@@ -507,7 +518,7 @@ def sync_user(cli: XClient, conn, cfg, uid: str) -> dict:
                 r = _page_loop(cli, conn, w, p, str(bottom), f"backfill-{mode}", max_posts=max_posts,
                                backfill=True, level=COMPLETE_LEVEL.get(mode, 0))
             report["backfill"] = r
-            done = r["reached_end"] or (max_posts is not None and r["returned"] >= max_posts)
+            done = r["reached_end"] or (max_posts is not None and r["kept"] >= max_posts)
         else:
             done = True
         if done:

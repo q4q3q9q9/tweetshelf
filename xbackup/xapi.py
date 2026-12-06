@@ -131,6 +131,30 @@ class XApiError(RuntimeError):
         self.body = body
 
 
+class CursorRejected(RuntimeError):
+    """X refused a saved paging cursor (pagination_token / next_token): expired or invalid.
+    Raised only for the paged request that carried the cursor, never for follow-up lookups."""
+
+
+def cursor_rejected(e: Exception, token: str | None) -> bool:
+    """True when a 400 answers a request that carried `token` and X names the cursor as the
+    bad parameter. Other 400s (bad fields, bad ids, ...) are real errors."""
+    if not token or not isinstance(e, XApiError) or e.status != 400:
+        return False
+    body = e.body or ""
+    return "pagination_token" in body or "next_token" in body
+
+
+def paged_get(cli, path: str, params: dict, token: str | None, **kw) -> dict:
+    """cli.get for a paged list; a rejected cursor becomes CursorRejected."""
+    try:
+        return cli.get(path, params, **kw)
+    except XApiError as e:
+        if cursor_rejected(e, token):
+            raise CursorRejected(str(e)) from e
+        raise
+
+
 class BudgetHalt(RuntimeError):
     """persist=True: a lasting stop (total budget / balance floor) that needs `xb resume`;
     the caller records it after any open transaction is rolled back."""

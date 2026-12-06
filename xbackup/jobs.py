@@ -14,7 +14,10 @@ from .log import kv, log
 from .media import run_media
 from .sync import import_folder, replay_pending, sync_bookmarks, sync_folders
 from .watch import sync_all_users, sync_user
-from .xapi import XClient
+from .xapi import BudgetHalt, XClient
+
+# paid jobs whose stored posts get their media downloaded right after (CDN: no API cost)
+MEDIA_AFTER = ("daily", "bookmarks", "folders", "users", "user", "folder-import", "likes", "mine", "likes-fill")
 
 class JobBusy(RuntimeError):
     """Another job holds the lock; nothing was started."""
@@ -208,47 +211,27 @@ def run(cfg, name: str, conn=None, *, _slot: int | None = None, **kw) -> dict:
                 out["media"] = run_media(conn, cfg)
                 return out
             name = "likes-fill"
-        with job(cfg, conn, name) as (cli, s):
-            # daily runs only sync all bookmarks when the user turned that on; the explicit
-            # "只同步书签" button always runs
-            if name == "bookmarks" or (name == "daily" and cfg["bookmarks"].get("enabled")):
-                CURRENT["step"] = "bookmarks"
-                s["bookmarks"] = sync_bookmarks(cli, conn, cfg)
-            elif name == "daily":
-                s["bookmarks"] = "off"
-            if name == "folders" or (name == "daily" and folders_due(cfg, conn)):
-                CURRENT["step"] = "folders"
-                cli.job_key = name
-                s["folders"] = sync_folders(cli, conn, cfg, only=kw.get("only"))
-            if name in ("daily", "users"):
-                CURRENT["step"] = "accounts"
-                s["users"] = sync_all_users(cli, conn, cfg)
-            if name == "user":
-                CURRENT["step"] = "account"
-                s["user"] = sync_user(cli, conn, cfg, kw["user_id"])
-            if name == "folder-import":
-                CURRENT["step"] = "folders"
-                s["folder_import"] = import_folder(cli, conn, kw["folder_id"], kw["ids"])
-            if name == "likes" or (name == "daily" and cfg["likes"].get("enabled")):
-                from .owned import sync_owned
-                CURRENT["step"] = "likes"
-                s["likes"] = sync_owned(cli, conn, cfg, "like")
-            if name == "mine" or (name == "daily" and cfg["mine"].get("enabled")):
-                from .owned import sync_owned
-                CURRENT["step"] = "mine"
-                s["mine"] = sync_owned(cli, conn, cfg, "mine")
-            if name == "likes-fill":
-                from .owned import fill_partial
-                CURRENT["step"] = "likes-fill"
-                s["likes_fill"] = fill_partial(cli, conn, kw.get("fill_limit"))
-            if name == "following":
-                from .following import sync_following
-                CURRENT["step"] = "following"
-                s["following"] = sync_following(cli, conn)
-            out.update(s)
-        if name in ("daily", "bookmarks", "folders", "users", "user", "folder-import", "likes", "mine", "likes-fill"):
+        halt = None
+        try:
+            _paid(cfg, conn, name, out, kw)
+        except BudgetHalt as e:
+            if name not in MEDIA_AFTER:
+                raise
+            # the paid part stopped at a budget gate (recorded as 'halted'); posts it already
+            # stored still get their media, which costs no API request
+            halt = e
+        if name in MEDIA_AFTER:
             CURRENT["step"] = "media"
-            out["media"] = run_media(conn, cfg)
+            try:
+                out["media"] = run_media(conn, cfg)
+            except Exception as e:
+                if halt is None:
+                    raise
+                out["media"] = {"error": f"{type(e).__name__}: {e}"[:500]}
+                log.error(kv("media.failed_after_halt", job=name, error=out["media"]["error"]))
+            if halt is not None:
+                _note_media(conn, name, out["media"])
+                raise halt
         return out
     finally:
         if name == "daily":
@@ -263,6 +246,59 @@ def run(cfg, name: str, conn=None, *, _slot: int | None = None, **kw) -> dict:
                 conn.close()
         finally:
             release(fd)
+
+
+def _note_media(conn, name: str, media: dict) -> None:
+    """Add the media step's result to the halted run's record (shown in the job history)."""
+    row = conn.execute("SELECT id, summary_json FROM job_runs WHERE job_key=? ORDER BY id DESC LIMIT 1",
+                       (name,)).fetchone()
+    if row:
+        s = json.loads(row["summary_json"] or "{}")
+        s["media"] = media
+        conn.execute("UPDATE job_runs SET summary_json=? WHERE id=?",
+                     (json.dumps(s, ensure_ascii=False, default=str), row["id"]))
+
+
+def _paid(cfg, conn, name: str, out: dict, kw: dict) -> None:
+    """The part of a job that calls the X API (one job_runs row)."""
+    with job(cfg, conn, name) as (cli, s):
+        # daily runs only sync all bookmarks when the user turned that on; the explicit
+        # "只同步书签" button always runs
+        if name == "bookmarks" or (name == "daily" and cfg["bookmarks"].get("enabled")):
+            CURRENT["step"] = "bookmarks"
+            s["bookmarks"] = sync_bookmarks(cli, conn, cfg)
+        elif name == "daily":
+            s["bookmarks"] = "off"
+        if name == "folders" or (name == "daily" and folders_due(cfg, conn)):
+            CURRENT["step"] = "folders"
+            cli.job_key = name
+            s["folders"] = sync_folders(cli, conn, cfg, only=kw.get("only"))
+        if name in ("daily", "users"):
+            CURRENT["step"] = "accounts"
+            s["users"] = sync_all_users(cli, conn, cfg)
+        if name == "user":
+            CURRENT["step"] = "account"
+            s["user"] = sync_user(cli, conn, cfg, kw["user_id"])
+        if name == "folder-import":
+            CURRENT["step"] = "folders"
+            s["folder_import"] = import_folder(cli, conn, kw["folder_id"], kw["ids"])
+        if name == "likes" or (name == "daily" and cfg["likes"].get("enabled")):
+            from .owned import sync_owned
+            CURRENT["step"] = "likes"
+            s["likes"] = sync_owned(cli, conn, cfg, "like")
+        if name == "mine" or (name == "daily" and cfg["mine"].get("enabled")):
+            from .owned import sync_owned
+            CURRENT["step"] = "mine"
+            s["mine"] = sync_owned(cli, conn, cfg, "mine")
+        if name == "likes-fill":
+            from .owned import fill_partial
+            CURRENT["step"] = "likes-fill"
+            s["likes_fill"] = fill_partial(cli, conn, kw.get("fill_limit"))
+        if name == "following":
+            from .following import sync_following
+            CURRENT["step"] = "following"
+            s["following"] = sync_following(cli, conn)
+        out.update(s)
 
 
 def run_in_background(cfg, name: str, **kw) -> None:

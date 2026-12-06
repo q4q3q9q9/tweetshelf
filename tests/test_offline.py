@@ -11,8 +11,15 @@ from pathlib import Path
 
 TMP = Path(tempfile.mkdtemp())
 os.environ["XB_DATA_DIR"] = str(TMP / "data")
-os.environ["XB_CONFIG"] = str(Path(__file__).resolve().parent.parent / "config.example.yaml")
-os.environ.pop("XB_PASSWORD", None)
+# The example config, but with a KEYS file in the temp dir holding only a fake Client ID: the
+# tests never read the real KEYS or X_* variables, and need no credentials to run.
+_example = (Path(__file__).resolve().parent.parent / "config.example.yaml").read_text(encoding="utf-8")
+assert "keys_file: ./KEYS" in _example
+(TMP / "config.yaml").write_text(_example.replace("keys_file: ./KEYS", f"keys_file: {TMP / 'KEYS'}"), encoding="utf-8")
+(TMP / "KEYS").write_text("CLIENT_ID=VGVzdENsaWVudElkMDAwMDE6MTpjaQ\n", encoding="utf-8")   # base64 'TestClientId00001:1:ci'
+os.environ["XB_CONFIG"] = str(TMP / "config.yaml")
+for _v in ("XB_PASSWORD", "X_CLIENT_ID", "X_CLIENT_SECRET", "X_BEARER_TOKEN"):
+    os.environ.pop(_v, None)
 
 import httpx  # noqa: E402
 
@@ -89,7 +96,7 @@ except BudgetHalt:
 n_after_fail = conn.execute("SELECT COUNT(*) FROM bookmarks").fetchone()[0]
 cursor = conn.execute("SELECT cursor FROM sync_state WHERE job_key='bookmarks'").fetchone()["cursor"]
 check("#6 pages before the failure are saved as bookmarks", n_after_fail == 200, n_after_fail)
-check("#6 resume cursor stored", cursor == "p2", cursor)
+check("#6 resume cursor stored", json.loads(cursor)["token"] == "p2", cursor)
 cli2 = FakeCli(pages)
 r = sync.sync_bookmarks(cli2, conn, cfg)
 first_req = cli2.calls[0][1].get("pagination_token")
@@ -674,7 +681,7 @@ try:
 except BudgetHalt:
     pass
 cur = conn.execute("SELECT cursor FROM sync_state WHERE job_key='bookmarks'").fetchone()["cursor"]
-check("Q3 the page's progress is saved with the stashed page", cur == "p1", cur)
+check("Q3 the page's progress is saved with the stashed page", cur and json.loads(cur)["token"] == "p1", cur)
 ImportCli.ok = True
 c3 = ImportCli(pages_q3)
 replay_pending(c3, conn)
@@ -1660,6 +1667,282 @@ check("D1 groups stay together (browse, sections, manage)",
 check("D2 every device gets the same layout", lan.get("/api/status").json()["sidebar"] == sb)
 lan.put("/api/sidebar", json={})
 check("D2 reset restores the default", lan.get("/api/status").json()["sidebar"][0] == {"id": "all", "hidden": False, "icon": None})
+
+# ==== Codex review round 8: cursors, stashed lookups, media after a halt, "last N" ============
+from xbackup.xapi import XApiError  # noqa: E402
+from xbackup import owned as owned_mod, setup as setup_mod  # noqa: E402
+from xbackup.ingest import stash as stash_  # noqa: E402
+
+STALE = ('{"errors":[{"parameters":{"pagination_token":["t100"]},"message":"The `pagination_token` '
+         'query parameter value [t100] is not valid"}],"title":"Invalid Request","status":400}')
+
+
+def fresh_db(name):
+    c = connect(TMP / f"{name}.db")
+    with tx(c):
+        upsert_user(c, {"id": "1", "username": "a", "name": "A"})
+    return c
+
+
+class ListCli(FakeCli):
+    """Bookmarks / likes / own posts over one newest-first id list; cursors are 't<offset>'.
+    Each run's fake hands out cursors with its own letter (pfx); a cursor from an earlier run
+    is refused like an expired one (HTTP 400 naming pagination_token)."""
+    def __init__(self, ids, prefix="bookmarks", size=100, fail_tok=None, pfx="t", first_fail=None,
+                 reject_body=STALE):
+        super().__init__([])
+        self.ids, self.prefix, self.size, self.pfx = ids, prefix, size, pfx
+        self.fail_tok, self.first_fail, self.reject_body = fail_tok, first_fail, reject_body
+
+    def get(self, path, params, kind, endpoint=None):
+        if endpoint.split(":")[0] != self.prefix:
+            return super().get(path, params, kind, endpoint)
+        self.calls.append((endpoint, dict(params)))
+        tok = params.get("pagination_token")
+        if tok and not tok.startswith(self.pfx):
+            raise XApiError(400, self.reject_body)
+        if tok and tok == self.fail_tok:
+            raise BudgetHalt("simulated stop")
+        if not tok and self.first_fail:
+            raise self.first_fail
+        off = int(tok[1:]) if tok else 0
+        meta = {"next_token": f"{self.pfx}{off + self.size}"} if off + self.size < len(self.ids) else {}
+        return {"data": [tweet(i) for i in self.ids[off:off + self.size]], "meta": meta}
+
+
+def order(c, sql):
+    return [r[0] for r in c.execute(sql)]
+
+
+old_ids = list(range(30249, 29999, -1))           # 250 bookmarks, newest first
+added_ids = list(range(30304, 30299, -1))         # 5 bookmarked after the interrupted import
+BM_ORDER = "SELECT tweet_id FROM bookmarks ORDER BY seq DESC"
+
+# ---- C1 first bookmark import: an expired cursor -> read again from the newest page ---------
+c1 = fresh_db("c1")
+try:
+    sync.sync_bookmarks(ListCli(old_ids, fail_tok="t100"), c1, cfg)
+except BudgetHalt:
+    pass
+cur1 = json.loads(c1.execute("SELECT cursor FROM sync_state WHERE job_key='bookmarks'").fetchone()["cursor"])
+check("K1 interrupted import keeps 100 bookmarks and the cursor", cur1["token"] == "t100" and
+      len(order(c1, BM_ORDER)) == 100)
+lc1 = ListCli(added_ids + old_ids, pfx="s")
+r_c1 = sync.sync_bookmarks(lc1, c1, cfg)
+want = [str(i) for i in added_ids + old_ids]
+check("K1 one run recovers: complete, no duplicates, newest-first order (new ones on top)",
+      order(c1, BM_ORDER) == want and get_meta(c1, "bookmarks_backfill_done") == "1", r_c1)
+check("K1 the re-read is visible in the result and the request log",
+      r_c1.get("reread") and any(e == "bookmarks:reread" for e, _ in lc1.calls)
+      and c1.execute("SELECT cursor FROM sync_state WHERE job_key='bookmarks'").fetchone()["cursor"] is None)
+check("K1 the expired cursor was sent once", sum(p.get("pagination_token") == "t100" for _, p in lc1.calls) == 1)
+
+# first page fails too: a clear error, the dead cursor is gone, the next run starts over
+c1b = fresh_db("c1b")
+try:
+    sync.sync_bookmarks(ListCli(old_ids, fail_tok="t100"), c1b, cfg)
+except BudgetHalt:
+    pass
+try:
+    sync.sync_bookmarks(ListCli(old_ids, pfx="s", first_fail=XApiError(503, "down")), c1b, cfg)
+    check("K1 first page failing too ends the run with an error", False)
+except XApiError as e:
+    check("K1 first page failing too ends the run with an error", e.status == 503)
+check("K1 ... and the expired cursor is not kept for the next run",
+      c1b.execute("SELECT cursor FROM sync_state WHERE job_key='bookmarks'").fetchone()["cursor"] is None
+      and get_meta(c1b, "bookmarks_backfill_done") != "1")
+lc1b = ListCli(old_ids, pfx="s")
+sync.sync_bookmarks(lc1b, c1b, cfg)
+check("K1 ... which then completes without sending it again",
+      order(c1b, BM_ORDER) == [str(i) for i in old_ids] and not any(p.get("pagination_token") == "t100" for _, p in lc1b.calls),
+      (len(order(c1b, BM_ORDER)), order(c1b, BM_ORDER)[:3], [p.get("pagination_token") for _, p in lc1b.calls]))
+
+# any other 400 on the resumed page is a real error (cursor kept, nothing re-read)
+c1c = fresh_db("c1c")
+try:
+    sync.sync_bookmarks(ListCli(old_ids, fail_tok="t100"), c1c, cfg)
+except BudgetHalt:
+    pass
+lc1c = ListCli(old_ids, pfx="s", reject_body='{"title":"Invalid Request","detail":"tweet.fields is invalid"}')
+try:
+    sync.sync_bookmarks(lc1c, c1c, cfg)
+    check("K1 another 400 is reported, not treated as an expired cursor", False)
+except XApiError as e:
+    keep = json.loads(c1c.execute("SELECT cursor FROM sync_state WHERE job_key='bookmarks'").fetchone()["cursor"])
+    check("K1 another 400 is reported, not treated as an expired cursor",
+          e.status == 400 and keep["token"] == "t100" and len(lc1c.calls) == 1)
+
+# ---- C2 likes / my posts: an expired cursor while resuming the first read ------------------
+orig_missing = setup_mod.missing_scopes
+setup_mod.missing_scopes = lambda cfg_: set()
+for kind_, job_ in (("like", "likes"), ("mine", "mine")):
+    OW_ORDER = f"SELECT tweet_id FROM owned_items WHERE kind='{kind_}' ORDER BY seq DESC"
+    c2 = fresh_db(f"c2{kind_}")
+    try:
+        owned_mod.sync_owned(ListCli(old_ids, prefix=job_, fail_tok="t100"), c2, cfg, kind_)
+    except BudgetHalt:
+        pass
+    lc2 = ListCli(added_ids + old_ids, prefix=job_, pfx="s")
+    r_c2 = owned_mod.sync_owned(lc2, c2, cfg, kind_)
+    check(f"K2 {job_}: one run recovers from an expired cursor (order, no duplicates, done)",
+          order(c2, OW_ORDER) == want and get_meta(c2, f"{job_}_backfill_done") == "1"
+          and r_c2["pages"] > 0 and r_c2.get("reread"), r_c2)
+    c2b = fresh_db(f"c2b{kind_}")
+    try:
+        owned_mod.sync_owned(ListCli(old_ids, prefix=job_, fail_tok="t100"), c2b, cfg, kind_)
+    except BudgetHalt:
+        pass
+    try:
+        owned_mod.sync_owned(ListCli(old_ids, prefix=job_, pfx="s", first_fail=XApiError(503, "down")),
+                             c2b, cfg, kind_)
+        check(f"K2 {job_}: first page failing too is an error, not a success", False)
+    except XApiError:
+        check(f"K2 {job_}: first page failing too is an error, not a success",
+              get_meta(c2b, f"{job_}_backfill_done") != "1" and get_meta(c2b, f"{job_}_resume") is None)
+setup_mod.missing_scopes = orig_missing
+
+# ---- C3 a quoted post paid for before an interruption is not looked up again ---------------
+c3 = fresh_db("c3")
+
+
+class RefCli(FakeCli):
+    def __init__(self):
+        super().__init__([])
+        self.ref_calls, self.user_fail = 0, True
+
+    def get(self, path, params, kind, endpoint=None):
+        if endpoint == "tweets/lookup_referenced":
+            self.ref_calls += 1
+            return {"data": [tweet(5002, "77")]}
+        if endpoint == "users/lookup":
+            if "77" in params["ids"].split(","):
+                if self.user_fail:
+                    self.user_fail = False
+                    raise BudgetHalt("simulated stop")
+                return {"data": [{"id": "77", "username": "q77", "name": "Q"}]}
+            return {"data": []}
+        return super().get(path, params, kind, endpoint)
+
+
+rc3 = RefCli()
+pid3 = stash_(c3, {"data": [{**tweet(5001), "referenced_tweets": [{"type": "quoted", "id": "5002"}]}]}, "manual")
+try:
+    sync.finish_payload(rc3, c3, pid3)
+except BudgetHalt:
+    pass
+sync.replay_pending(rc3, c3)
+check("K3 resume reuses the stashed quoted post: one lookup, both stored, nothing left stashed",
+      rc3.ref_calls == 1 and c3.execute("SELECT COUNT(*) FROM tweets WHERE tweet_id IN ('5001','5002')").fetchone()[0] == 2
+      and c3.execute("SELECT COUNT(*) FROM pending_payloads").fetchone()[0] == 0, rc3.ref_calls)
+
+# ---- C5 "last N" counts posts the settings keep --------------------------------------------
+
+
+class QuoteTimeline(TimelineCli):
+    def __init__(self, ids, quotes, uid, **kw):
+        super().__init__(ids, **kw)
+        self.quotes, self.uid = {int(q) for q in quotes}, uid
+
+    def get(self, path, params, kind, endpoint=None):
+        r = super().get(path, params, kind, endpoint)
+        for t in r.get("data") or []:
+            t["author_id"] = self.uid
+            if int(t["id"]) in self.quotes:
+                t["referenced_tweets"] = [{"type": "quoted", "id": "1"}]
+        return r
+
+
+def last_n_case(uid, n, kinds, runs):
+    """kinds: 'q'/'o' per post, newest first. runs: list of fail_after_pages (None = no failure)."""
+    with tx(conn):
+        upsert_user(conn, {"id": uid, "username": f"u{uid}", "name": uid})
+    watch.add_watch(conn, uid, "count", n, quotes=False)
+    start = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id=?", (uid,)).fetchone()[0])
+    ids = [start - (k + 1) * 1000 for k in range(len(kinds))]
+    quotes = [i for i, k in zip(ids, kinds) if k == "q"]
+    for fail in runs:
+        try:
+            watch.sync_user(QuoteTimeline(ids, quotes, uid, page=2, fail_after_pages=fail), conn, cfg, uid)
+        except BudgetHalt:
+            pass
+    stored = {int(r[0]) for r in conn.execute("SELECT tweet_id FROM tweets WHERE author_id=?", (uid,))}
+    w = conn.execute("SELECT * FROM watch_users WHERE user_id=?", (uid,)).fetchone()
+    low = min(int(r[0]) for r in conn.execute("SELECT from_id FROM user_coverage WHERE user_id=?", (uid,)))
+    return ids, stored, w, low
+
+
+ids5, st5, w5, _ = last_n_case("51", 1, "qo", [None])
+check("K5 quotes off + last 1: the original under a quote is stored",
+      st5 == {ids5[1]} and w5["backfill_done"] == 1 and w5["backfill_progress"] == 1, (st5, ids5))
+ids5, st5, w5, _ = last_n_case("52", 1, "qqoo", [None])
+check("K5 a page that is all filtered keeps paging", st5 == {ids5[2]} and w5["backfill_done"] == 1, st5)
+# interrupted after the first backfill page (call 1 = newer-than-start check, call 2 = page 1)
+ids5, st5, w5, low5 = last_n_case("53", 2, "qoqqoo", [2, None])
+check("K5 interrupted 'last 2' resumes below what it read and stops at the 2nd kept post",
+      st5 == {ids5[1], ids5[4]} and w5["backfill_done"] == 1 and w5["backfill_progress"] == 2, (st5, ids5))
+check("K5 coverage ends at the last post checked (older ones stay unread for a larger N)",
+      low5 == ids5[4], (low5, ids5))
+
+# ---- C4 a budget halt in the paid part still downloads media of posts already stored -------
+from xbackup import jobs as jobs_mod  # noqa: E402
+
+
+class MediaPageCli(ListCli):
+    def get(self, path, params, kind, endpoint=None):
+        r = super().get(path, params, kind, endpoint)
+        if endpoint.startswith("bookmarks:"):
+            for t in r["data"]:
+                t["attachments"] = {"media_keys": [f"mk{t['id']}"]}
+            r["includes"] = {"media": [{"media_key": f"mk{t['id']}", "type": "photo",
+                                        "url": f"https://pbs.twimg.com/media/{t['id']}.jpg"} for t in r["data"]]}
+        return r
+
+
+orig_sb, orig_rm, orig_bal4 = jobs_mod.sync_bookmarks, jobs_mod.run_media, XClient.balance
+XClient.balance = lambda self, record=True: 100.0
+set_meta(conn, "bookmarks_inc_resume", None)
+conn.execute("UPDATE sync_state SET cursor=NULL WHERE job_key='bookmarks'")
+seen4 = []
+jobs_mod.sync_bookmarks = lambda cli_, c_, cfg_: sync.sync_bookmarks(
+    MediaPageCli([9702, 9701], size=1, fail_tok="t1"), c_, cfg_)
+
+
+def fake_media(c_, cfg_, **k):
+    seen4.append(c_.execute("SELECT download_status FROM media WHERE media_key='mk9702'").fetchone())
+    return {"done": 1}
+
+
+jobs_mod.run_media = fake_media
+try:
+    jobs_mod.run(cfg, "bookmarks")
+    halted4 = False
+except BudgetHalt:
+    halted4 = True
+row4 = conn.execute("SELECT status, summary_json FROM job_runs WHERE job_key='bookmarks' ORDER BY id DESC").fetchone()
+check("K4 budget halt: media of the stored page still runs, the job still reports 'halted'",
+      halted4 and seen4 and seen4[0] is not None and seen4[0][0] == "pending" and row4["status"] == "halted"
+      and json.loads(row4["summary_json"]).get("media") == {"done": 1}, (seen4, dict(row4)))
+
+
+def media_down(c_, cfg_, **k):
+    raise RuntimeError("cdn down")
+
+
+def halt_now(cli_, c_, cfg_):
+    raise BudgetHalt("simulated stop")
+
+
+jobs_mod.sync_bookmarks, jobs_mod.run_media = halt_now, media_down
+try:
+    jobs_mod.run(cfg, "bookmarks")
+    err4 = None
+except Exception as e:
+    err4 = e
+row4 = conn.execute("SELECT status, summary_json FROM job_runs WHERE job_key='bookmarks' ORDER BY id DESC").fetchone()
+check("K4 media failing too: both errors can be found (halt raised, media error in the record)",
+      isinstance(err4, BudgetHalt) and row4["status"] == "halted"
+      and "cdn down" in json.loads(row4["summary_json"])["media"]["error"], (err4, dict(row4)))
+jobs_mod.sync_bookmarks, jobs_mod.run_media, XClient.balance = orig_sb, orig_rm, orig_bal4
 
 print()
 failed = [n for n, ok in results if not ok]
