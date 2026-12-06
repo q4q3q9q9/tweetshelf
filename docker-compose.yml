@@ -1,0 +1,22 @@
+# Single container. Replace the paths and the LAN IP below with your NAS's.
+# First start: the generated web password is printed once in the container log
+# (docker logs xbackup); change it with: docker exec -it xbackup /app/.venv/bin/xb set-password
+services:
+  xbackup:
+    build: .
+    image: xbackup:latest
+    container_name: xbackup
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      # XB_PROXY: http://192.168.1.2:7890      # outbound proxy for api.x.com / twimg, if needed
+    ports:
+      # publish on the NAS's LAN IPv4 only (not 0.0.0.0, not IPv6). Clients must reach the
+      # container with their own LAN address: a userland-proxied connection shows up as
+      # 172.17.0.1 and is refused by web.allow_networks.
+      - "192.168.1.10:8765:8765"
+    volumes:
+      - /path/on/ssd/xbackup/config:/config    # config.yaml + KEYS (chmod 600)
+      - /path/on/ssd/xbackup/data:/data        # database, tokens, logs
+      - /path/on/hdd/xbackup/media:/media      # images, videos, thumbnails, avatars
+      - /path/on/hdd/xbackup/backup:/backup    # daily database copies (on another disk than /data)

@@ -1,0 +1,11 @@
+KEYS
+config.yaml
+data/
+.venv/
+**/__pycache__/
+*.pyc
+tests/
+design/
+.claude/
+.DS_Store
+*.db

@@ -1,0 +1,74 @@
+# Copy to config.yaml and adjust. Most knobs below can also be changed in the web UI
+# (Settings are stored in the database and override this file). Secrets do NOT go here:
+# put them in the KEYS file (or env vars X_CLIENT_ID, X_CLIENT_SECRET, X_BEARER_TOKEN).
+
+data_dir: ./data            # database, tokens, logs (and media / backups unless set below)
+media_dir: ""               # images, videos, thumbnails, avatars; empty = data_dir (e.g. put on the HDD)
+backup_dir: ""              # daily database copies; empty = data_dir/backup (better on another disk)
+keys_file: ./KEYS
+
+# Outbound proxy for api.x.com / pbs.twimg.com / video.twimg.com.
+# Leave empty for a direct connection. Examples: http://192.168.1.2:7890, socks5://...
+proxy: ""
+
+prices:                      # USD per returned resource; check the X developer console
+  owned_read: 0.001          # your own bookmarks, following list
+  folder_read: 0.0           # folder list + folder post ids: no balance change seen (2026-11-25); re-check
+  post_read: 0.005           # other people's posts (lookup, timelines, quoted posts)
+  user_read: 0.010           # user profiles
+  mine_read: 0.005           # your own posts via your timeline (conservative; may be billed as owned read $0.001)
+  following_read: 0.010     # following list, per user (unverified; check `xb costs` after the first sync)
+  media_read: 0.005          # each expanded media object (observed 2026-11-25: 3 runs reconcile exactly)
+  bill_includes: true        # expanded users/posts ARE billed (observed); we avoid expanding them
+
+budget:
+  total_usd: 10.0            # stop once local estimated spend reaches this
+  min_balance_usd: 2.0       # stop if the X credit balance falls below this
+  daily_usd: 1.0             # 0 disables the daily limit
+
+bookmarks:
+  enabled: false             # sync ALL bookmarks (newest 800 on first run). Off = only chosen folders
+  first_page_size: 0         # incremental first page; 0 = auto (expected new bookmarks + stop_after_known)
+  backfill_page_size: 100    # used while the bookmark table is empty
+  stop_after_known: 3        # consecutive known bookmarks => stop paging
+
+likes:
+  enabled: false             # sync the posts you liked (your own likes only: X keeps everyone's likes private)
+  media_policy: skip         # images/videos of liked posts: download | text_only | skip
+
+mine:
+  enabled: false             # sync the posts you write (retweets excluded)
+
+folders:
+  default_policy: skip       # newly discovered X folders: download | text_only | skip (opt-in)
+  unfiled_policy: skip       # media of bookmarks that are in no X folder (only matters when bookmarks.enabled)
+  check_every_days: 1        # X returns only the newest 20 ids per folder; checking less often
+                             # than every ~20 new bookmarks per folder will miss some
+
+media:
+  thumb_width: 480
+  max_video_mb: 20           # larger videos are skipped (poster kept); 0 = no limit
+  timeout_s: 120
+
+schedule:
+  enabled: true
+  daily_time: "06:00"        # local time (TZ env var), runs bookmarks -> folders -> accounts -> media
+
+watch:                       # defaults for the "add account" form
+  default_backfill: now      # now | count | months | all | all-max
+  default_value: 50
+  default_retweets: false
+  default_replies: false
+
+auth:
+  # must match a Callback URI registered for the app in the X developer console
+  redirect_uri: http://127.0.0.1:8765/callback
+
+web:
+  host: 127.0.0.1            # in Docker: 0.0.0.0 inside the container; publish the port on the LAN IP only
+  port: 8765
+  # Home LAN ranges only. Docker-internal 172.16.0.0/12 is left out on purpose: with Docker's
+  # userland proxy every forwarded client (even one from the internet over IPv6) appears as
+  # 172.17.0.1. The real protection is publishing the port on the LAN IPv4 only.
+  allow_networks: [127.0.0.0/8, 10.0.0.0/8, 192.168.0.0/16, "::1/128", "fc00::/7"]
+  session_days: 30

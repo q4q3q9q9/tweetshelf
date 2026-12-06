@@ -1,0 +1,1669 @@
+"""Offline regression tests. No network, no real X API, temp data dir.
+
+Run:  uv run python tests/test_offline.py
+"""
+import json
+import pathlib
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+TMP = Path(tempfile.mkdtemp())
+os.environ["XB_DATA_DIR"] = str(TMP / "data")
+os.environ["XB_CONFIG"] = str(Path(__file__).resolve().parent.parent / "config.example.yaml")
+os.environ.pop("XB_PASSWORD", None)
+
+import httpx  # noqa: E402
+
+from xbackup import impact, media, oauth, settings, sync, web  # noqa: E402
+from xbackup.config import load_config  # noqa: E402
+from xbackup.db import connect, get_meta, set_meta, tx  # noqa: E402
+from xbackup.ingest import upsert_user  # noqa: E402
+from xbackup.xapi import BudgetHalt, TokenStore, XClient  # noqa: E402
+
+cfg = load_config()
+conn = connect(cfg.db_path)
+settings.apply(cfg, conn)
+results = []
+
+
+def check(name, cond, info=""):
+    results.append((name, bool(cond)))
+    print(("PASS " if cond else "FAIL ") + name + (f"  [{info}]" if info else ""))
+
+
+def tweet(i, author="1"):
+    return {"id": str(i), "text": f"t{i}", "author_id": author, "created_at": "2026-11-01T00:00:00.000Z"}
+
+
+with tx(conn):
+    upsert_user(conn, {"id": "1", "username": "a", "name": "A"})
+set_meta(conn, "my_user_id", "999")
+
+
+class FakeCli:
+    """Bookmarks endpoint serving `pages` (lists of ids); optional failure on a page index."""
+    def __init__(self, pages, fail_on=None, folders=None, lookups=None):
+        self.pages, self.fail_on, self.calls = pages, fail_on, []
+        self.folders = folders or {}
+        self.lookups = lookups if lookups is not None else []
+        self.job_key = None
+
+    def me(self):
+        return "999"
+
+    def batch_size(self, kind, want=100):
+        return want
+
+    def get(self, path, params, kind, endpoint=None):
+        self.calls.append((endpoint, dict(params)))
+        if endpoint.split(":")[0] == "bookmarks":
+            idx = int(params.get("pagination_token", "p0")[1:])
+            if self.fail_on == idx:
+                raise BudgetHalt("simulated stop")
+            data = [tweet(i) for i in self.pages[idx]]
+            meta = {"next_token": f"p{idx + 1}"} if idx + 1 < len(self.pages) else {}
+            return {"data": data, "meta": meta}
+        if endpoint == "bookmarks/folders":
+            return {"data": [{"id": k, "name": k} for k in self.folders]}
+        if endpoint == "bookmarks/folder_posts":
+            fid = path.rsplit("/", 1)[1]
+            return {"data": [{"id": i} for i in self.folders[fid]]}
+        if endpoint == "tweets/lookup":
+            ids = params["ids"].split(",")
+            self.lookups.append(ids)
+            return {"data": [tweet(i) for i in ids]}
+        if endpoint == "users/lookup":
+            return {"data": []}
+        raise AssertionError(endpoint)
+
+
+# ---- #6 interrupted first import resumes from the saved cursor --------------------------
+pages = [list(range(1000, 1100)), list(range(1100, 1200)), list(range(1200, 1250))]
+cli = FakeCli(pages, fail_on=2)
+try:
+    sync.sync_bookmarks(cli, conn, cfg)
+except BudgetHalt:
+    pass
+n_after_fail = conn.execute("SELECT COUNT(*) FROM bookmarks").fetchone()[0]
+cursor = conn.execute("SELECT cursor FROM sync_state WHERE job_key='bookmarks'").fetchone()["cursor"]
+check("#6 pages before the failure are saved as bookmarks", n_after_fail == 200, n_after_fail)
+check("#6 resume cursor stored", cursor == "p2", cursor)
+cli2 = FakeCli(pages)
+r = sync.sync_bookmarks(cli2, conn, cfg)
+first_req = cli2.calls[0][1].get("pagination_token")
+check("#6 next run resumes at the failed page (no re-billing)", first_req == "p2" and r["resumed"], first_req)
+check("#6 import finished", get_meta(conn, "bookmarks_backfill_done") == "1" and
+      conn.execute("SELECT COUNT(*) FROM bookmarks").fetchone()[0] == 250)
+seqs = [r_[0] for r_ in conn.execute("SELECT seq FROM bookmarks ORDER BY CAST(tweet_id AS INTEGER)")]
+check("#6 bookmark order is newest-first across the resume", all(a > b for a, b in zip(seqs, seqs[1:])))
+
+# ---- #1 first import does not inflate the daily rate -------------------------------------
+rate = impact._new_bookmarks_per_day(conn)
+check("#1 rate ignores the 250-item first import", rate == impact.DEFAULT_NEW_PER_DAY, rate)
+page = sync.auto_page_size(conn, 3)
+check("#1 auto page size stays small after import", page <= 30, page)
+# simulate 10 days of incremental history, 15/day
+with tx(conn):
+    for d in range(10):
+        for k in range(15):
+            tid = f"5{d:02d}{k:03d}"
+            conn.execute("INSERT INTO tweets(tweet_id,author_id,text,created_at,raw_json,first_seen_at) VALUES(?,?,?,?,?,?)",
+                         (tid, "1", "x", "2026-11-01T00:00:00.000Z", "{}", "2026-11-01T00:00:00Z"))
+            conn.execute("INSERT INTO bookmarks(tweet_id,seq,bookmarked_at,is_estimated,origin) VALUES(?,?,strftime('%Y-%m-%dT%H:%M:%SZ','now',?),1,'incremental')",
+                         (tid, 900000 + d * 100 + k, f"-{d}.5 days"))
+rate = impact._new_bookmarks_per_day(conn)
+check("#1 rate follows daily syncs only", 13 <= rate <= 17, round(rate, 2))
+
+# incremental run: new items get higher seq than everything before
+top_before = conn.execute("SELECT MAX(seq) FROM bookmarks").fetchone()[0]
+cli3 = FakeCli([[2001, 2002, 1000, 1001, 1002]])
+r = sync.sync_bookmarks(cli3, conn, cfg)
+s2001 = conn.execute("SELECT seq, origin FROM bookmarks WHERE tweet_id='2001'").fetchone()
+check("#6 incremental: new bookmarks sort above old ones", s2001["seq"] > top_before and s2001["origin"] == "incremental")
+check("#6 incremental stops after 3 known", r["new"] == 2, r)
+
+# ---- #2 folder switched skip -> download hydrates ids recorded while skipped -------------
+folders = {"F": ["3001", "3002"]}
+with tx(conn):
+    conn.execute("INSERT INTO x_folders(folder_id,name,media_policy) VALUES('F','F','skip')")
+lookups = []
+sync.sync_folders(FakeCli([], folders=folders, lookups=lookups), conn, cfg)
+check("#2 skip folder: ids recorded, nothing fetched", lookups == [] and
+      conn.execute("SELECT COUNT(*) FROM tweet_x_folders WHERE folder_id='F'").fetchone()[0] == 2)
+conn.execute("UPDATE x_folders SET media_policy='download' WHERE folder_id='F'")
+lookups = []
+sync.sync_folders(FakeCli([], folders=folders, lookups=lookups), conn, cfg)
+check("#2 after switching to download the known ids are fetched", lookups and sorted(lookups[0]) == ["3001", "3002"], lookups)
+lookups = []
+sync.sync_folders(FakeCli([], folders=folders, lookups=lookups), conn, cfg)
+check("#2 next check does not fetch them again", lookups == [], lookups)
+
+# ---- #4 unknown size over the cap is remembered -----------------------------------------
+def big_stream(request):
+    return httpx.Response(200, content=iter([b"x" * 65536] * 400))   # ~25 MB, no content-length
+
+
+http = httpx.Client(transport=httpx.MockTransport(big_stream))
+try:
+    media._fetch(http, "https://video.twimg.com/a.mp4", TMP / "v.mp4", max_bytes=1 << 20)
+    check("#4 TooLarge raised without content-length", False)
+except media.TooLarge as e:
+    check("#4 TooLarge raised without content-length, size is a lower bound", e.size > (1 << 20) and not e.exact, e.size)
+check("#4 no partial file left behind", not (TMP / "v.mp4").exists() and not (TMP / "v.mp4.part").exists())
+
+# ---- #5 re-downloading a shared file does not delete it ---------------------------------
+PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+       b"\x00\x00\x00\rIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82")
+orig_client = media.httpx.Client
+media.httpx.Client = lambda *a, **k: orig_client(transport=httpx.MockTransport(lambda r: httpx.Response(200, content=PNG)))
+with tx(conn):
+    for tid in ("7001", "7002"):
+        conn.execute("INSERT INTO tweets(tweet_id,author_id,text,created_at,raw_json,first_seen_at) VALUES(?,?,?,?,?,?)",
+                     (tid, "1", "x", "2026-11-02T00:00:00.000Z", "{}", "2026-11-02T00:00:00Z"))
+        conn.execute("INSERT INTO tweet_sources(tweet_id,source,first_seen_at) VALUES(?,?,?)", (tid, "manual", "x"))
+        conn.execute("INSERT INTO media(media_key,type,remote_url,download_status) VALUES(?,?,?,?)",
+                     (f"k{tid}", "photo", f"https://pbs.twimg.com/media/{tid}.png?name=orig", "pending"))
+        conn.execute("INSERT INTO tweet_media(tweet_id,media_key,position) VALUES(?,?,0)", (tid, f"k{tid}"))
+media.run_media(conn, cfg)
+rows = {r_["media_key"]: r_["local_path"] for r_ in conn.execute("SELECT media_key, local_path FROM media WHERE media_key IN ('k7001','k7002')")}
+shared = rows["k7001"] == rows["k7002"]
+check("dedup: identical images share one file", shared, rows)
+owner = "k7002" if rows["k7002"].endswith("7002_0.png") else "k7001"
+conn.execute("UPDATE media SET download_status='pending' WHERE media_key=?", (owner,))
+media.run_media(conn, cfg)
+path = conn.execute("SELECT local_path FROM media WHERE media_key=?", (owner,)).fetchone()[0]
+check("#5 re-download of the shared file keeps it on disk", (cfg.data_dir / path).exists(), path)
+media.httpx.Client = orig_client
+
+# ---- #3 token refresh adopts a token rotated by someone else -----------------------------
+ts = TokenStore(cfg)
+with ts.lock():
+    ts.data.update(access_token="OLD", refresh_token="R1", expires_at=None)
+    ts.save()
+a = XClient(cfg, conn)          # created before the other refresh (holds OLD in memory)
+b = TokenStore(cfg)
+with b.lock():
+    b.reload()
+    b.replace_tokens({"access_token": "NEW", "refresh_token": "R2", "expires_in": 7200}, "refresh")
+
+
+def no_network(*args, **kw):
+    raise AssertionError("refresh must not call X when a newer token exists")
+
+
+a.http.post = no_network
+a.refresh(used_token="OLD")
+check("#3 stale client adopts the newer token without spending its old refresh token",
+      a.tokens.access_token == "NEW" and a.tokens.data["refresh_token"] == "R2")
+
+# ---- #3 re-authorization link and callback parsing --------------------------------------
+url = oauth.start(cfg, conn)
+q = httpx.URL(url).params
+check("#3 authorize URL uses PKCE + offline.access", q.get("code_challenge_method") == "S256"
+      and "offline.access" in q.get("scope", "") and q.get("redirect_uri") == cfg["auth"]["redirect_uri"])
+state = json.loads(get_meta(conn, "oauth_pending"))["state"]
+code, st = oauth.parse_callback(f"http://127.0.0.1:8765/callback?state={state}&code=abc")
+check("#3 pasted callback address is parsed", code == "abc" and st == state)
+try:
+    oauth.finish(cfg, conn, "http://127.0.0.1:8765/callback?state=WRONG&code=abc")
+    check("#3 wrong state rejected", False)
+except ValueError:
+    check("#3 wrong state rejected", True)
+
+# ---- #7 / #8 / #9 via the web app -------------------------------------------------------
+from fastapi.testclient import TestClient  # noqa: E402
+
+web.ensure_password(cfg)
+check("#7 password generated at startup when none is set", bool(get_meta(conn, "web_password_hash")))
+app = web.create_app(cfg)
+lan = TestClient(app, client=("192.168.1.20", 5000))
+r_ = lan.post("/api/login", json={"password": "anything-long"})
+check("#7 first visitor cannot set the password", r_.status_code == 401, r_.status_code)
+docker_gw = TestClient(app, client=("172.17.0.1", 5000))
+check("#8 docker gateway address is refused by default", docker_gw.get("/api/auth").status_code == 403)
+set_meta(conn, "web_password_hash", web.hash_password("test-pass-123"))
+check("#7 login with the real password works", lan.post("/api/login", json={"password": "test-pass-123"}).status_code == 200)
+# #9: delete removes the thumbnail too
+thumb = conn.execute("SELECT thumb_path FROM media WHERE media_key='k7001'").fetchone()[0]
+conn.execute("UPDATE media SET local_path='media/x/solo.png', thumb_path='thumbs/x/solo.webp' WHERE media_key='k7001'")
+(cfg.data_dir / "media/x").mkdir(parents=True, exist_ok=True)
+(cfg.data_dir / "thumbs/x").mkdir(parents=True, exist_ok=True)
+(cfg.data_dir / "media/x/solo.png").write_bytes(PNG)
+(cfg.data_dir / "thumbs/x/solo.webp").write_bytes(b"w")
+r_ = lan.delete("/api/tweets/7001")
+check("#9 local delete removes original and thumbnail", r_.status_code == 200 and not (cfg.data_dir / "media/x/solo.png").exists()
+      and not (cfg.data_dir / "thumbs/x/solo.webp").exists())
+
+
+# =========================== Codex review regressions ======================================
+from xbackup import jobs, watch  # noqa: E402
+
+# ---- C1 deleting a post keeps media another post still uses --------------------------------
+with tx(conn):
+    for tid in ("8001", "8002"):
+        conn.execute("INSERT INTO tweets(tweet_id,author_id,text,created_at,raw_json,first_seen_at) VALUES(?,?,?,?,?,?)",
+                     (tid, "1", "x", "2026-11-03T00:00:00.000Z", "{}", "x"))
+        conn.execute("INSERT INTO tweet_sources(tweet_id,source,first_seen_at) VALUES(?,?,?)", (tid, "manual", "x"))
+    conn.execute("INSERT INTO media(media_key,type,remote_url,download_status,local_path,thumb_path) VALUES"
+                 "('kshared','photo','u','done','media/s/shared.png','thumbs/s/shared.webp')")
+    conn.execute("INSERT INTO tweet_media VALUES('8001','kshared',0)")
+    conn.execute("INSERT INTO tweet_media VALUES('8002','kshared',0)")
+(cfg.data_dir / "media/s").mkdir(parents=True, exist_ok=True)
+(cfg.data_dir / "thumbs/s").mkdir(parents=True, exist_ok=True)
+(cfg.data_dir / "media/s/shared.png").write_bytes(PNG)
+(cfg.data_dir / "thumbs/s/shared.webp").write_bytes(b"w")
+lan.delete("/api/tweets/8001")
+check("C1 media shared with another post survives the delete",
+      (cfg.data_dir / "media/s/shared.png").exists() and (cfg.data_dir / "thumbs/s/shared.webp").exists()
+      and conn.execute("SELECT download_status FROM media WHERE media_key='kshared'").fetchone()[0] == "done")
+lan.delete("/api/tweets/8002")
+check("C1 last reference deleted -> file removed", not (cfg.data_dir / "media/s/shared.png").exists())
+
+
+# ---- C2 'from now' starts when the account is added, not at its first sync -----------------
+class TimelineCli:
+    """Fake /2/users/:id/tweets honouring since_id/until_id over a fixed set of post ids."""
+    def __init__(self, ids, fail_after_pages=None, page=2):
+        self.ids = sorted((int(i) for i in ids), reverse=True)
+        self.calls, self.fail_after, self.page, self.job_key = [], fail_after_pages, page, None
+
+    def batch_size(self, kind, want=100):
+        return want
+
+    def get(self, path, params, kind, endpoint=None):
+        if path == "/2/users" or (path.startswith("/2/users/") and not path.endswith("/tweets")):
+            return {"data": []}          # author look-ups / the username check before a search
+        self.calls.append(dict(params))
+        if self.fail_after is not None and len(self.calls) > self.fail_after:
+            raise BudgetHalt("simulated interruption")
+        lo, hi = int(params.get("since_id", 0)), int(params.get("until_id", 10 ** 30))
+        window = [i for i in self.ids if lo < i < hi]
+        start = int(params.get("pagination_token") or params.get("next_token") or "0")
+        chunk = window[start:start + self.page]
+        meta = {"next_token": str(start + self.page)} if start + self.page < len(window) else {}
+        if chunk:
+            meta.update(newest_id=str(chunk[0]), oldest_id=str(chunk[-1]))
+        return {"data": [tweet(i) for i in chunk], "meta": meta}
+
+
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+t_add = datetime.now(timezone.utc) - timedelta(hours=10)
+real_snow = watch.snowflake_at
+watch.snowflake_at = lambda dt: real_snow(t_add) if dt > t_add else real_snow(dt)   # "add" happened 10h ago
+watch.add_watch(conn, "1", "now", None)
+watch.snowflake_at = real_snow
+start_id = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='1'").fetchone()[0])
+posted_after_add = [int(real_snow(t_add + timedelta(hours=h))) + 7 for h in (1, 2, 3)]
+older = [int(real_snow(t_add - timedelta(days=3))) + 7]
+tc = TimelineCli(posted_after_add + older)
+watch.sync_user(tc, conn, cfg, "1")
+got = {r[0] for r in conn.execute("SELECT tweet_id FROM tweet_sources WHERE source='user'")}
+check("C2 posts between adding and the first sync are fetched", {str(i) for i in posted_after_add} <= got, len(got))
+check("C2 posts before adding are not fetched (mode 'now')", str(older[0]) not in got)
+check("C2 first request starts at the add-time point", int(tc.calls[0]["since_id"]) == start_id)
+
+# ---- C4 interrupted account paging resumes without re-reading saved pages ------------------
+with tx(conn):
+    upsert_user(conn, {"id": "2", "username": "b", "name": "B"})
+t2 = datetime.now(timezone.utc) - timedelta(days=1)
+watch.snowflake_at = lambda dt: real_snow(t2) if dt > t2 else real_snow(dt)
+watch.add_watch(conn, "2", "now", None)
+watch.snowflake_at = real_snow
+new_posts = [int(real_snow(t2 + timedelta(minutes=m))) + 7 for m in range(10, 70, 10)]   # 6 posts, 3 pages of 2
+tc1 = TimelineCli(new_posts, fail_after_pages=2)
+orig_tweet = tweet
+tweet = lambda i, author="2": orig_tweet(i, author)   # these posts belong to account 2  # noqa: E731
+try:
+    watch.sync_user(tc1, conn, cfg, "2")
+except BudgetHalt:
+    pass
+saved_first = {r[0] for r in conn.execute("SELECT tweet_id FROM tweets WHERE author_id='2'")}
+check("C4 pages before the interruption are saved", len(saved_first) == 4, len(saved_first))
+tc2 = TimelineCli(new_posts)
+watch.sync_user(tc2, conn, cfg, "2")
+asked = [c for c in tc2.calls]
+first_window = asked[0]
+reread = [str(i) for i in new_posts if str(i) in saved_first and
+          int(first_window.get("since_id", 0)) < i < int(first_window.get("until_id", 10 ** 30))]
+check("C4 retry only asks for the missing gap", not reread, first_window)
+check("C4 all posts saved after the retry",
+      conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id='2'").fetchone()[0] == 6)
+tweet = orig_tweet
+
+# ---- C3 gates reserve the worst case of the next request -----------------------------------
+gate = XClient(cfg, conn)
+gate.cfg.raw["budget"] = {"total_usd": 0, "min_balance_usd": 0, "daily_usd": 1.0}
+conn.execute("DELETE FROM meta WHERE key='halted'")
+conn.execute("INSERT INTO api_calls(called_at,endpoint,est_cost_usd,http_status) VALUES(strftime('%Y-%m-%dT%H:%M:%SZ','now'),'x',0.99,200)")
+try:
+    gate.check_budget({"max_results": 100, "_path": "/2/users/1/tweets"}, "post")
+    check("C3 request that could cross the daily limit is refused", False)
+except BudgetHalt:
+    check("C3 request that could cross the daily limit is refused", True)
+conn.execute("UPDATE api_calls SET est_cost_usd=0.5 WHERE endpoint='x'")
+p_ = {"max_results": 100, "_path": "/2/users/1/tweets"}
+gate.check_budget(p_, "post")
+check("C3 page size shrinks to what still fits", 5 <= p_["max_results"] <= 20, p_["max_results"])
+gate._bal, gate._bal_call_id = 2.05, conn.execute("SELECT MAX(id) FROM api_calls").fetchone()[0]
+gate.cfg.raw["budget"] = {"total_usd": 0, "min_balance_usd": 2.0, "daily_usd": 0}
+try:
+    gate.check_budget({"ids": ",".join(["1"] * 10)}, "post")
+    check("C3 balance floor is enforced per request", False)
+except BudgetHalt:
+    check("C3 balance floor is enforced per request", True)
+conn.execute("DELETE FROM meta WHERE key='halted'")
+conn.execute("DELETE FROM api_calls WHERE endpoint='x'")
+settings.apply(cfg, conn)
+
+# ---- C5 shared media downloads if any referencing post wants it ----------------------------
+with tx(conn):
+    conn.execute("INSERT INTO x_folders(folder_id,name,media_policy) VALUES('S','S','skip')")
+    for tid, src in (("9001", "bookmark"), ("9002", "manual")):
+        conn.execute("INSERT INTO tweets(tweet_id,author_id,text,created_at,raw_json,first_seen_at) VALUES(?,?,?,?,?,?)",
+                     (tid, "1", "x", "2026-11-04T00:00:00.000Z", "{}", "x"))
+        conn.execute("INSERT INTO tweet_sources(tweet_id,source,first_seen_at) VALUES(?,?,?)", (tid, src, "x"))
+    conn.execute("INSERT INTO tweet_x_folders(tweet_id,folder_id,position,seen_at) VALUES('9001','S',0,'x')")
+    conn.execute("INSERT INTO media(media_key,type,remote_url,download_status) VALUES('kboth','photo','https://pbs.twimg.com/media/b.png?name=orig','pending')")
+    conn.execute("INSERT INTO tweet_media VALUES('9001','kboth',0)")
+    conn.execute("INSERT INTO tweet_media VALUES('9002','kboth',0)")
+media.httpx.Client = lambda *a, **k: orig_client(transport=httpx.MockTransport(lambda r: httpx.Response(200, content=PNG)))
+media.run_media(conn, cfg)
+media.httpx.Client = orig_client
+check("C5 media shared by a skipped bookmark and a saved post is downloaded",
+      conn.execute("SELECT download_status FROM media WHERE media_key='kboth'").fetchone()[0] == "done")
+
+# ---- C6 re-authorization keeps the old token when the identity check fails -----------------
+ts = TokenStore(cfg)
+with ts.lock():
+    ts.reload()
+    before = ts.data["access_token"]
+oauth.start(cfg, conn)
+state = json.loads(get_meta(conn, "oauth_pending"))["state"]
+
+
+def fake_x(request):
+    if request.url.path.endswith("/oauth2/token"):
+        return httpx.Response(200, json={"access_token": "OTHER", "refresh_token": "R9", "expires_in": 7200})
+    return httpx.Response(503, text="unavailable")
+
+
+orig_oauth_client = oauth.httpx.Client
+oauth.httpx.Client = lambda *a, **k: orig_oauth_client(transport=httpx.MockTransport(fake_x))
+try:
+    oauth.finish(cfg, conn, f"http://127.0.0.1:8765/callback?state={state}&code=c")
+    check("C6 identity check failure keeps the old token", False)
+except ValueError:
+    ts.reload()
+    check("C6 identity check failure keeps the old token", ts.data["access_token"] == before)
+oauth.httpx.Client = orig_oauth_client
+
+# ---- daily backup ---------------------------------------------------------------------------
+path = jobs.backup_db(cfg)
+import sqlite3  # noqa: E402
+check("backup is a readable SQLite copy", sqlite3.connect(path).execute("SELECT COUNT(*) FROM tweets").fetchone()[0] >= 0)
+for d in range(1, 10):
+    (cfg.data_dir / "backup" / f"xb-2026010{d}.db").write_bytes(b"")
+jobs.backup_db(cfg)
+check("backup keeps the newest 7", len(list((cfg.data_dir / "backup").glob("xb-[0-9]*.db"))) == 7)
+
+
+# =========================== Codex review round 2 ==========================================
+from xbackup.sync import replay_pending  # noqa: E402
+
+# ---- R1 interrupted daily bookmark sync does not miss the rest ----------------------------
+set_meta(conn, "bookmarks_backfill_done", 1)
+inc_pages = [[6101, 6102], [6103, 6104], [1000, 1001, 1002]]   # 1000.. are old, already known
+try:
+    sync.sync_bookmarks(FakeCli(inc_pages, fail_on=1), conn, cfg)
+except BudgetHalt:
+    pass
+check("R1 first page of the interrupted run is saved but marked unfinished",
+      conn.execute("SELECT COUNT(*) FROM bookmarks WHERE tweet_id IN ('6101','6102') AND pending=1").fetchone()[0] == 2)
+r = sync.sync_bookmarks(FakeCli(inc_pages), conn, cfg)
+got = {x[0]: x[1] for x in conn.execute("SELECT tweet_id, seq FROM bookmarks WHERE tweet_id IN ('6101','6102','6103','6104')")}
+check("R1 retry continues past the unfinished items and saves the rest", len(got) == 4, got)
+check("R1 order stays newest-first", got.get("6101", 0) > got.get("6102", 0) > got.get("6103", 0) > got.get("6104", 0))
+check("R1 nothing left marked unfinished", conn.execute("SELECT COUNT(*) FROM bookmarks WHERE pending=1").fetchone()[0] == 0)
+
+
+# ---- R2 a paid response survives a failure in the follow-up lookups -----------------------
+class FailingResolveCli(FakeCli):
+    def get(self, path, params, kind, endpoint=None):
+        if endpoint == "users/lookup":
+            raise BudgetHalt("simulated: author lookup refused")
+        if endpoint == "tweets/lookup":
+            return {"data": [tweet(i, author="77") for i in params["ids"].split(",")]}
+        return super().get(path, params, kind, endpoint)
+
+
+class WorkingResolveCli(FakeCli):
+    def get(self, path, params, kind, endpoint=None):
+        if endpoint == "users/lookup":
+            return {"data": [{"id": "77", "username": "u77", "name": "U77"}]}
+        return super().get(path, params, kind, endpoint)
+
+
+try:
+    sync.hydrate(FailingResolveCli([]), conn, ["6201"], "bookmark", as_bookmark=True)
+except BudgetHalt:
+    pass
+check("R2 the paid page is kept while its author lookup failed",
+      conn.execute("SELECT COUNT(*) FROM pending_payloads").fetchone()[0] == 1)
+n = replay_pending(WorkingResolveCli([]), conn)
+check("R2 next run stores it without asking X for the post again",
+      n == 1 and conn.execute("SELECT COUNT(*) FROM tweets WHERE tweet_id='6201'").fetchone()[0] == 1
+      and conn.execute("SELECT COUNT(*) FROM bookmarks WHERE tweet_id='6201'").fetchone()[0] == 1
+      and conn.execute("SELECT COUNT(*) FROM pending_payloads").fetchone()[0] == 0)
+
+# ---- R3 concurrent requests cannot jointly exceed the budget ------------------------------
+conn.execute("DELETE FROM meta WHERE key='halted'")
+budget = {"total_usd": 0, "min_balance_usd": 0, "daily_usd": 0}
+A, B = XClient(cfg, connect(cfg.db_path)), XClient(cfg, connect(cfg.db_path))
+worst_one = A._item_worst("post")
+spent_now = A.spent_today()
+for c_ in (A, B):
+    c_.cfg.raw["budget"] = dict(budget, daily_usd=round(spent_now + worst_one * 1.5, 6))
+inner = {}
+
+
+def a_transport(request):
+    # while A's request is in flight, B tries one of the same size
+    try:
+        B.get("/2/tweets", {"ids": "1"}, kind="post", endpoint="tweets/lookup")
+        inner["b"] = "sent"
+    except BudgetHalt:
+        inner["b"] = "refused"
+    return httpx.Response(200, json={"data": [tweet(1)]})
+
+
+A.http = httpx.Client(transport=httpx.MockTransport(a_transport))
+B.http = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"data": [tweet(1)]})))
+A.tokens.data["access_token"] = B.tokens.data["access_token"] = "T"
+A.tokens.data["expires_at"] = B.tokens.data["expires_at"] = None
+A.get("/2/tweets", {"ids": "1"}, kind="post", endpoint="tweets/lookup")
+check("R3 a second request during the first is refused (booking counted)", inner.get("b") == "refused", inner)
+check("R3 the booking is settled to the real estimate afterwards",
+      conn.execute("SELECT COUNT(*) FROM api_calls WHERE summary_json LIKE '%reserved%'").fetchone()[0] == 0)
+settings.apply(cfg, conn)
+
+# ---- R4 unknown balance blocks paid requests when a floor is set --------------------------
+U = XClient(cfg, conn)
+U.cfg.raw["budget"] = {"total_usd": 0, "min_balance_usd": 2.0, "daily_usd": 0}
+U.balance = lambda record=True: None
+try:
+    U.preflight()
+    check("R4 preflight stops when the balance cannot be read", False)
+except BudgetHalt as e:
+    check("R4 preflight stops when the balance cannot be read", not e.persist)
+try:
+    U.check_budget({"ids": "1"}, "post")
+    check("R4 single paid request also refused", False)
+except BudgetHalt:
+    check("R4 single paid request also refused", True)
+check("R4 free requests still allowed", U.check_budget({}, "folder") == 0.0)
+settings.apply(cfg, conn)
+
+# ---- R5 switching to all-max continues past an 'all' that already finished ----------------
+with tx(conn):
+    upsert_user(conn, {"id": "3", "username": "c", "name": "C"})
+watch.add_watch(conn, "3", "all", None)
+conn.execute("UPDATE user_coverage SET complete_to_start=1 WHERE user_id='3'")
+watch.add_watch(conn, "3", "all-max", None)
+tc5 = TimelineCli([])
+watch.sync_user(tc5, conn, cfg, "3")
+check("R5 all-max backfill runs although 'all' was complete",
+      any("exclude" not in c or "replies" not in c.get("exclude", "") for c in tc5.calls if "since_id" not in c),
+      [c.get("exclude") for c in tc5.calls])
+
+# ---- R8 'last N' stores exactly N even though X pages hold at least 5 ---------------------
+with tx(conn):
+    upsert_user(conn, {"id": "4", "username": "d", "name": "D"})
+watch.add_watch(conn, "4", "count", 1)
+start4 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='4'").fetchone()[0])
+older4 = [start4 - k * 1000 for k in range(1, 8)]
+tweet = lambda i, author="4": orig_tweet(i, author)  # noqa: E731
+watch.sync_user(TimelineCli(older4, page=5), conn, cfg, "4")
+tweet = orig_tweet
+n4 = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id='4'").fetchone()[0]
+check("R8 'last 1' stores exactly 1", n4 == 1, n4)
+check("R8 estimate counts the 5-post page minimum", watch.estimate(cfg, {"tweet_count": 100}, "count", 1)["max_posts"] == 5)
+
+# ---- R6 / R7 scheduler retries when busy; backup runs even when the sync stops -------------
+jobs.LOCK.acquire()
+try:
+    res = jobs.scheduler_tick(cfg, datetime.now().replace(hour=23, minute=59))
+finally:
+    jobs.LOCK.release()
+check("R6 busy at the scheduled time -> not marked done, retried next tick",
+      res == "busy" and get_meta(conn, "scheduler_last_day") is None, res)
+for f_ in (cfg.data_dir / "backup").glob("xb-*.db"):
+    f_.unlink()
+set_meta(conn, "halted", "simulated stop")
+try:
+    jobs.run(cfg, "daily")
+except BudgetHalt:
+    pass
+set_meta(conn, "halted", None)
+check("R7 daily backup is written even though the sync stopped at a gate",
+      len(list((cfg.data_dir / "backup").glob("xb-*.db"))) == 1)
+
+
+# =========================== following picker + local tags =================================
+from xbackup.following import sync_following  # noqa: E402
+
+
+class FollowCli(FakeCli):
+    def get(self, path, params, kind, endpoint=None):
+        if endpoint == "users/following":
+            page = int(params.get("pagination_token", "0"))
+            people = [[{"id": "f1", "username": "alice", "name": "Alice", "description": "cats"},
+                       {"id": "f2", "username": "bob", "name": "Bob"}],
+                      [{"id": "f3", "username": "carol", "name": "Carol"}]][page]
+            return {"data": people, "meta": {"next_token": "1"} if page == 0 else {}}
+        return super().get(path, params, kind, endpoint)
+
+
+r = sync_following(FollowCli([]), conn)
+check("F1 following list synced across pages", r["following"] == 3 and
+      conn.execute("SELECT COUNT(*) FROM following").fetchone()[0] == 3)
+lst = lan.get("/api/following").json()
+check("F1 nobody is picked by default", not any(u["watched"] for u in lst["users"]), [u["watched"] for u in lst["users"]])
+pv = impact.preview(cfg, conn, {"watch_add:f1": {"mode": "count", "value": 50}, "action:following": True})
+check("F2 picking an account shows its cost before saving", pv["once_usd"] > 0 and len(pv["items"]) == 2, pv["once_usd"])
+r = lan.post("/api/following/apply", json={"add": ["f1", "f2"], "remove": []}).json()
+check("F2 picked accounts start archiving with the default backfill", r["added"] == 2 and
+      conn.execute("SELECT COUNT(*) FROM watch_users WHERE user_id IN ('f1','f2') AND enabled=1").fetchone()[0] == 2
+      and conn.execute("SELECT COUNT(*) FROM user_coverage WHERE user_id='f1'").fetchone()[0] == 1)
+r = lan.post("/api/following/apply", json={"add": [], "remove": ["f2"]}).json()
+check("F2 unpicking stops archiving", r["removed"] == 1 and
+      conn.execute("SELECT enabled FROM watch_users WHERE user_id='f2'").fetchone()[0] == 0)
+
+# tags
+r = lan.post("/api/tweets/6101/tags", json={"name": "收藏夹A"}).json()
+tid_tag = r["id"]
+lan.post("/api/tweets/6102/tags", json={"name": "收藏夹A"})
+lan.post("/api/tweets/6102/tags", json={"id": tid_tag})            # duplicate is ignored
+tags_ = lan.get("/api/tags").json()
+check("T1 tagging by name creates the tag once", len([g for g in tags_ if g["name"] == "收藏夹A"]) == 1
+      and [g for g in tags_ if g["name"] == "收藏夹A"][0]["count"] == 2, tags_)
+items = lan.get(f"/api/tweets?view=tag&tag={tid_tag}").json()["items"]
+check("T1 tag view lists exactly the tagged posts", sorted(i["id"] for i in items) == ["6101", "6102"])
+check("T1 posts carry their tags", all(any(g["id"] == tid_tag for g in i["tags"]) for i in items))
+lan.post("/api/tags", json={"name": "其他"})
+check("T2 renaming onto an existing name is refused", lan.patch(f"/api/tags/{tid_tag}", json={"name": "其他"}).status_code == 409)
+check("T2 rename works", lan.patch(f"/api/tags/{tid_tag}", json={"name": "精选"}).status_code == 200)
+lan.delete(f"/api/tweets/6101/tags/{tid_tag}")
+check("T3 untag removes only the link", conn.execute("SELECT COUNT(*) FROM tweet_folders WHERE folder_id=?", (tid_tag,)).fetchone()[0] == 1
+      and conn.execute("SELECT COUNT(*) FROM tweets WHERE tweet_id='6101'").fetchone()[0] == 1)
+lan.delete(f"/api/tags/{tid_tag}")
+check("T3 deleting a tag keeps the posts", conn.execute("SELECT COUNT(*) FROM folders WHERE folder_id=?", (tid_tag,)).fetchone()[0] == 0
+      and conn.execute("SELECT COUNT(*) FROM tweets WHERE tweet_id='6102'").fetchone()[0] == 1)
+
+
+# =========================== Codex review round 3 ==========================================
+# ---- Q1 a daily sync cut short continues from its saved page next time --------------------
+conn.execute("DELETE FROM meta WHERE key IN ('halted','bookmarks_inc_resume')")
+pages_q1 = [[7101, 7102], [7103, 7104], [1000, 1001, 1002]]
+try:
+    sync.sync_bookmarks(FakeCli(pages_q1, fail_on=1), conn, cfg)
+except BudgetHalt:
+    pass
+check("Q1 resume point saved when the daily run stops", json.loads(get_meta(conn, "bookmarks_inc_resume") or "{}").get("token") == "p1")
+cq = FakeCli(pages_q1)
+sync.sync_bookmarks(cq, conn, cfg)
+first_tok = cq.calls[0][1].get("pagination_token")
+check("Q1 next run starts at the saved page, not page 1 again", first_tok == "p1", first_tok)
+got = {x[0] for x in conn.execute("SELECT tweet_id FROM bookmarks WHERE tweet_id IN ('7101','7102','7103','7104')")}
+check("Q1 all bookmarks of the interrupted run end up saved", len(got) == 4 and
+      conn.execute("SELECT COUNT(*) FROM bookmarks WHERE pending=1").fetchone()[0] == 0, got)
+
+# ---- Q2 requests in flight when the balance was read still count against the floor --------
+Q = XClient(cfg, connect(cfg.db_path))
+Q.cfg.raw["budget"] = {"total_usd": 0, "min_balance_usd": 2.0, "daily_usd": 0}
+from xbackup.xapi import PROCESS_TAG  # noqa: E402
+inflight_id = conn.execute("INSERT INTO api_calls(called_at,endpoint,est_cost_usd,owner,stage) VALUES(?,?,?,?,'sent')",
+                           ("2026-01-01T00:00:00Z", "inflight", Q._item_worst("post"), PROCESS_TAG)).lastrowid
+Q.http = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"data": {"total_balance": 2.03}})))
+Q.cfg.keys["bearer_token"] = "x"
+Q.balance(record=False)
+try:
+    Q.check_budget({"ids": "1"}, "post")
+    check("Q2 a request still in flight at the balance read is counted", False)
+except BudgetHalt:
+    check("Q2 a request still in flight at the balance read is counted", True)
+
+# ---- Q4 a gate filled only by in-flight bookings pauses instead of halting for good --------
+Q.cfg.raw["budget"] = {"total_usd": round(Q.spent_total() - Q._item_worst("post") + 0.03, 6), "min_balance_usd": 0, "daily_usd": 0}
+Q._bal = None
+conn.execute("DELETE FROM meta WHERE key='halted'")
+try:
+    Q.get("/2/tweets", {"ids": "1"}, kind="post", endpoint="tweets/lookup")
+    check("Q4 in-flight booking -> temporary pause", False)
+except BudgetHalt as e:
+    check("Q4 in-flight booking -> temporary pause, no lasting halt", not e.persist and get_meta(conn, "halted") is None, str(e))
+conn.execute("DELETE FROM api_calls WHERE id=?", (inflight_id,))
+settings.apply(cfg, conn)
+
+
+# ---- Q3 a stashed page carries its progress: the rerun does not request it again ----------
+class ImportCli(FakeCli):
+    """first import of 2 pages; author lookups fail until `ok` is set."""
+    ok = False
+
+    def get(self, path, params, kind, endpoint=None):
+        if endpoint == "users/lookup":
+            if not ImportCli.ok:
+                raise BudgetHalt("simulated: author lookup refused")
+            return {"data": [{"id": "88", "username": "u88", "name": "U88"}]}
+        r = super().get(path, params, kind, endpoint)
+        for t in r.get("data") or []:
+            t["author_id"] = "88"
+        return r
+
+
+set_meta(conn, "bookmarks_backfill_done", 0)          # first import not finished yet
+conn.execute("UPDATE sync_state SET cursor=NULL WHERE job_key='bookmarks'")
+with tx(conn):
+    conn.execute("DELETE FROM bookmarks WHERE origin='backfill'")
+pages_q3 = [[7301, 7302], [7303]]
+try:
+    sync.sync_bookmarks(ImportCli(pages_q3), conn, cfg)
+except BudgetHalt:
+    pass
+cur = conn.execute("SELECT cursor FROM sync_state WHERE job_key='bookmarks'").fetchone()["cursor"]
+check("Q3 the page's progress is saved with the stashed page", cur == "p1", cur)
+ImportCli.ok = True
+c3 = ImportCli(pages_q3)
+replay_pending(c3, conn)
+sync.sync_bookmarks(c3, conn, cfg)
+toks = [c[1].get("pagination_token") for c in c3.calls if c[0].startswith("bookmarks")]
+check("Q3 the rerun continues with the next page only", toks == ["p1"], toks)
+seqs = dict(conn.execute("SELECT tweet_id, seq FROM bookmarks WHERE tweet_id IN ('7301','7302','7303')").fetchall())
+check("Q3 replayed bookmarks keep their planned order", len(seqs) == 3 and seqs["7301"] > seqs["7302"] > seqs["7303"], seqs)
+
+# ---- Q5 turning on replies re-fetches history under the new settings ----------------------
+with tx(conn):
+    upsert_user(conn, {"id": "5", "username": "e", "name": "E"})
+watch.add_watch(conn, "5", "all-max", None)
+conn.execute("UPDATE user_coverage SET complete_to_start=2 WHERE user_id='5'")
+conn.execute("UPDATE watch_users SET backfill_done=1 WHERE user_id='5'")
+conn.execute("UPDATE watch_users SET include_replies=1 WHERE user_id='5'")
+t5 = TimelineCli([])
+watch.sync_user(t5, conn, cfg, "5")
+back = [c for c in t5.calls if "since_id" not in c]
+check("Q5 history is fetched again with replies kept", back and "replies" not in back[0].get("exclude", ""),
+      [c.get("exclude") for c in t5.calls])
+
+# ---- Q6 saving posts that are already local works even when the balance check would fail ----
+settings.save(conn, {"budget.min_balance_usd": 2.0})
+local_id = conn.execute("SELECT tweet_id FROM tweets WHERE length(tweet_id) >= 15 LIMIT 1").fetchone()[0]
+r6 = lan.post("/api/manual", json={"text": local_id})
+check("Q6 local-only save needs no balance check", r6.status_code == 200 and r6.json()["already"] == [local_id],
+      (r6.status_code, r6.text[:200], conn.execute("SELECT COUNT(*) FROM tweets WHERE tweet_id=?", (local_id,)).fetchone()[0]))
+conn.execute("DELETE FROM settings WHERE key='budget.min_balance_usd'")
+settings.apply(cfg, conn)
+
+
+# ---- Q7 a following sync cut short leaves the previous list in place ----------------------
+class HalfFollowCli(FollowCli):
+    def get(self, path, params, kind, endpoint=None):
+        if endpoint == "users/following" and params.get("pagination_token"):
+            raise BudgetHalt("simulated: stopped on page 2")
+        return super().get(path, params, kind, endpoint)
+
+
+before_list = sorted(r_[0] for r_ in conn.execute("SELECT user_id FROM following"))
+before_ts = get_meta(conn, "following_synced_at")
+try:
+    sync_following(HalfFollowCli([]), conn)
+except BudgetHalt:
+    pass
+after_list = sorted(r_[0] for r_ in conn.execute("SELECT user_id FROM following"))
+check("Q7 half a list never replaces the visible one", after_list == before_list and get_meta(conn, "following_synced_at") == before_ts)
+
+# ---- Q8 estimate matches real page reads ---------------------------------------------------
+check("Q8 'last 101' is estimated as 100 + 5 reads", watch.estimate(cfg, {"tweet_count": 999}, "count", 101)["max_posts"] == 105)
+
+
+# =========================== Codex review round 4 ==========================================
+# ---- W1 a resumed run that reached its end is settled even if the next pass fails ---------
+set_meta(conn, "bookmarks_backfill_done", 1)
+conn.execute("DELETE FROM meta WHERE key IN ('halted','bookmarks_inc_resume')")
+pw = [[8101, 8102], [8103, 8104], [1000, 1001, 1002]]
+try:
+    sync.sync_bookmarks(FakeCli(pw, fail_on=1), conn, cfg)          # day 1: stops on page 2
+except BudgetHalt:
+    pass
+
+
+class NoFreshCli(FakeCli):
+    def get(self, path, params, kind, endpoint=None):
+        if endpoint.startswith("bookmarks") and not params.get("pagination_token"):
+            raise BudgetHalt("simulated: budget gone before the newest-page check")
+        return super().get(path, params, kind, endpoint)
+
+
+try:
+    sync.sync_bookmarks(NoFreshCli(pw), conn, cfg)                   # day 2: resume ok, fresh pass fails
+except BudgetHalt:
+    pass
+check("W1 bookmarks of a finished resume are no longer 'unfinished'",
+      conn.execute("SELECT COUNT(*) FROM bookmarks WHERE pending=1").fetchone()[0] == 0)
+c3 = FakeCli(pw)
+sync.sync_bookmarks(c3, conn, cfg)                                    # day 3
+toks = [c[1].get("pagination_token") for c in c3.calls]
+check("W1 day 3 stops at the known bookmarks instead of re-reading the batch", "p2" not in toks, toks)
+
+# ---- W2 a request that settles while the balance is being read is still counted -----------
+Wq = XClient(cfg, connect(cfg.db_path))
+Wq.cfg.raw["budget"] = {"total_usd": 0, "min_balance_usd": 2.0, "daily_usd": 0}
+rid = conn.execute("INSERT INTO api_calls(called_at,endpoint,est_cost_usd,owner,stage) VALUES(?,?,?,?,'sent')",
+                   ("2026-01-01T00:00:00Z", "settles-during-balance", Wq._item_worst("post"), PROCESS_TAG)).lastrowid
+
+
+def credits(request):
+    # the in-flight request finishes while X is computing the balance
+    connect(cfg.db_path).execute("UPDATE api_calls SET http_status=200 WHERE id=?", (rid,))
+    return httpx.Response(200, json={"data": {"total_balance": 2.03}})
+
+
+Wq.http = httpx.Client(transport=httpx.MockTransport(credits))
+Wq.cfg.keys["bearer_token"] = "x"
+Wq.balance(record=False)
+try:
+    Wq.check_budget({"ids": "1"}, "post")
+    check("W2 cost settled during the balance read still counts", False)
+except BudgetHalt:
+    check("W2 cost settled during the balance read still counts", True)
+conn.execute("DELETE FROM api_calls WHERE id=?", (rid,))
+settings.apply(cfg, conn)
+
+# ---- W3 the CLI path also finishes stashed pages before doing anything else ----------------
+import xbackup.ingest as ingest_mod  # noqa: E402
+orig_bal = XClient.balance
+XClient.balance = lambda self, record=True: 100.0          # healthy balance, no network
+pid = ingest_mod.stash(conn, {"data": [tweet(8301)]}, "manual")
+with jobs.job(cfg, conn, "cli-test") as (cli_, summary_):
+    pass
+XClient.balance = orig_bal
+check("W3 a job entered from the CLI replays stashed pages", summary_.get("recovered_payloads") == 1 and
+      conn.execute("SELECT COUNT(*) FROM tweets WHERE tweet_id='8301'").fetchone()[0] == 1)
+
+
+# ---- W4 first import interrupted on its last page does not start over ----------------------
+class LastPageFails(FakeCli):
+    def get(self, path, params, kind, endpoint=None):
+        if endpoint == "users/lookup":
+            raise BudgetHalt("simulated: author lookup refused on the last page")
+        r = super().get(path, params, kind, endpoint)
+        if endpoint.startswith("bookmarks") and params.get("pagination_token") == "p1":
+            for t in r["data"]:
+                t["author_id"] = "99"              # unknown author -> lookup -> fails
+        return r
+
+
+set_meta(conn, "bookmarks_backfill_done", 0)
+conn.execute("UPDATE sync_state SET cursor=NULL WHERE job_key='bookmarks'")
+with tx(conn):
+    conn.execute("DELETE FROM bookmarks WHERE origin='backfill'")
+try:
+    sync.sync_bookmarks(LastPageFails([[8401], [8402]]), conn, cfg)
+except BudgetHalt:
+    pass
+check("W4 receiving the last page marks the import as received", get_meta(conn, "bookmarks_backfill_done") == "1")
+c4 = FakeCli([[8401], [8402]])
+class Author99(FakeCli):
+    def get(self, path, params, kind, endpoint=None):
+        if endpoint == "users/lookup":
+            return {"data": [{"id": "99", "username": "u99", "name": "U99"}]}
+        return super().get(path, params, kind, endpoint)
+
+
+replay_pending(Author99([]), conn)             # what every job does first (author lookup works now)
+sync.sync_bookmarks(c4, conn, cfg)
+check("W4 the next run does not start the import over", not any(c[0] == "bookmarks:import" for c in c4.calls)
+      and conn.execute("SELECT COUNT(*) FROM bookmarks WHERE tweet_id IN ('8401','8402') AND origin='backfill'").fetchone()[0] == 2,
+      [c[0] for c in c4.calls])
+
+# ---- W5 the following list continues from where the budget stopped it ----------------------
+conn.execute("DELETE FROM meta WHERE key='following_cursor'")
+try:
+    sync_following(HalfFollowCli([]), conn)
+except BudgetHalt:
+    pass
+check("W5 cursor kept after a partial following sync", get_meta(conn, "following_cursor") == "1")
+fc = FollowCli([])
+calls_before = []
+orig_get = fc.get
+fc.get = lambda path, params, kind, endpoint=None: (calls_before.append(dict(params)), orig_get(path, params, kind, endpoint))[1]
+r = sync_following(fc, conn)
+check("W5 next sync continues on page 2 and publishes the full list",
+      calls_before and calls_before[0].get("pagination_token") == "1" and r["following"] == 3, (calls_before[:1], r))
+
+# ---- W6 posts between changing the settings and the next sync are not missed ---------------
+with tx(conn):
+    upsert_user(conn, {"id": "6", "username": "g", "name": "G"})
+watch.add_watch(conn, "6", "now", None)
+lan.patch("/api/watch/6", json={"include_replies": True})
+start6 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='6' AND filters='rt0re1q1'").fetchone()[0])
+reply_after_change = start6 + 4096                                   # posted right after the change
+tweet = lambda i, author="6": orig_tweet(i, author)  # noqa: E731
+import time  # noqa: E402
+real_utcnow = watch._utcnow
+watch._utcnow = lambda: real_utcnow() + timedelta(minutes=10)    # the next sync runs 10 minutes later
+watch.sync_user(TimelineCli([reply_after_change]), conn, cfg, "6")
+watch._utcnow = real_utcnow
+tweet = orig_tweet
+check("W6 a reply posted after enabling replies but before the sync is archived",
+      conn.execute("SELECT COUNT(*) FROM tweets WHERE tweet_id=?", (str(reply_after_change),)).fetchone()[0] == 1)
+
+
+# =========================== Codex review round 5 ==========================================
+from xbackup import manual  # noqa: E402
+from xbackup.xapi import XApiError, release_orphans  # noqa: E402
+import socket  # noqa: E402
+
+
+# ---- V1 retrying a single save finishes the stashed response instead of asking X again -----
+class SaveCli(FakeCli):
+    def get(self, path, params, kind, endpoint=None):
+        self.calls.append((endpoint, dict(params)))
+        if endpoint == "users/lookup":
+            return {"data": [{"id": "55", "username": "u55", "name": "U55"}]}
+        raise AssertionError(f"unexpected request {endpoint}")
+
+
+ingest_mod.stash(conn, {"data": [tweet(9501, author="55")]}, "manual")
+sc = SaveCli([])
+r = r_v1 = manual.save_posts(sc, conn, ["9501"])
+check("V1 retry stores the stashed post without a new post request",
+      conn.execute("SELECT COUNT(*) FROM tweets WHERE tweet_id='9501'").fetchone()[0] == 1
+      and not any(c[0].startswith("tweets") for c in sc.calls) and r["already"] == ["9501"], sc.calls)
+check("V1 stash entry is cleared", conn.execute("SELECT COUNT(*) FROM pending_payloads").fetchone()[0] == 0)
+
+# ---- V2 bookings left by a process that died ------------------------------------------------
+dead = f"{socket.gethostname()}:999999:deadbeef"
+r_res = conn.execute("INSERT INTO api_calls(called_at,endpoint,est_cost_usd,owner,stage) VALUES(?,?,?,?,'reserved')",
+                     ("2026-01-02T00:00:00Z", "orphan-reserved", 5.0, dead)).lastrowid
+r_sent = conn.execute("INSERT INTO api_calls(called_at,endpoint,est_cost_usd,owner,stage) VALUES(?,?,?,?,'sent')",
+                      ("2026-01-02T00:00:00Z", "orphan-sent", 0.02, dead)).lastrowid
+release_orphans(conn)
+a_ = conn.execute("SELECT http_status, est_cost_usd FROM api_calls WHERE id=?", (r_res,)).fetchone()
+b_ = conn.execute("SELECT http_status, est_cost_usd FROM api_calls WHERE id=?", (r_sent,)).fetchone()
+check("V2 never-sent booking of a dead process is released", tuple(a_) == (0, 0.0), tuple(a_))
+check("V2 sent-but-unknown booking keeps its worst case, marked unknown", tuple(b_) == (-1, 0.02), tuple(b_))
+conn.execute("DELETE FROM api_calls WHERE id IN (?,?)", (r_res, r_sent))
+
+
+# ---- V4 a rejected following cursor restarts the staging list, keeping the visible one -----
+class StaleCursorCli(FollowCli):
+    def get(self, path, params, kind, endpoint=None):
+        if endpoint == "users/following" and params.get("pagination_token") == "stale":
+            raise XApiError(400, "invalid pagination token")
+        return super().get(path, params, kind, endpoint)
+
+
+set_meta(conn, "following_cursor", "stale")
+conn.execute("INSERT OR IGNORE INTO following_staging(user_id) VALUES('old-partial')")
+r = sync_following(StaleCursorCli([]), conn)
+lst = sorted(x[0] for x in conn.execute("SELECT user_id FROM following"))
+check("V4 rejected cursor -> list fetched again from page 1 and published",
+      r["following"] == 3 and "old-partial" not in lst and get_meta(conn, "following_cursor") is None, lst)
+
+# =========================== Codex review round 6 ==========================================
+check("V1 recovered post reported so the page starts its media download", r_v1.get("recovered") == ["9501"], r_v1)
+
+# ---- U1 a sent request whose answer is lost keeps its booking; a failed connect releases it --
+from xbackup.xapi import _lock_path, _process_alive  # noqa: E402
+U = XClient(cfg, connect(cfg.db_path))
+U.cfg.raw["budget"] = {"total_usd": 0, "min_balance_usd": 0, "daily_usd": 0}
+U.tokens.expiring = lambda: False
+
+
+def _raise(exc):
+    def h(req):
+        raise exc("boom", request=req)
+    return h
+
+
+for exc, want in ((httpx.ReadTimeout, "kept"), (httpx.ConnectError, "released")):
+    U.http = httpx.Client(transport=httpx.MockTransport(_raise(exc)))
+    try:
+        U.get("/2/tweets", {"ids": "1"}, kind="post", endpoint=f"u1-{want}")
+    except exc:
+        pass
+    row = conn.execute("SELECT http_status, est_cost_usd FROM api_calls WHERE endpoint=?", (f"u1-{want}",)).fetchone()
+    ok = (row["http_status"] == -1 and row["est_cost_usd"] > 0) if want == "kept" else \
+         (row["http_status"] == 0 and row["est_cost_usd"] == 0)
+    check(f"U1 {exc.__name__}: booking {want}", ok, tuple(row))
+conn.execute("DELETE FROM api_calls WHERE endpoint LIKE 'u1-%'")
+
+# ---- U2 liveness follows the owner's lock, not its hostname ---------------------------------
+other = "container-old:7:cafe0001"
+fd = os.open(_lock_path(U.run_dir, other), os.O_RDWR | os.O_CREAT, 0o600)
+import fcntl  # noqa: E402
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+check("U2 owner on another hostname holding its lock counts as running", _process_alive(other, U.run_dir))
+os.close(fd)                                    # the old container is gone
+check("U2 owner whose lock was dropped counts as gone, whatever its hostname",
+      not _process_alive(other, U.run_dir) and not _lock_path(U.run_dir, other).exists())
+r_o = conn.execute("INSERT INTO api_calls(called_at,endpoint,est_cost_usd,owner,stage) VALUES(?,?,?,?,'reserved')",
+                   ("2026-01-03T00:00:00Z", "u2", 9.0, other)).lastrowid
+release_orphans(conn, U.run_dir)
+check("U2 its never-sent booking is released", conn.execute("SELECT http_status FROM api_calls WHERE id=?", (r_o,)).fetchone()[0] == 0)
+conn.execute("DELETE FROM api_calls WHERE id=?", (r_o,))
+
+
+# ---- U3 a following list that keeps failing restarts once, then stops --------------------------
+class Always400Cli(FollowCli):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.first_pages = 0
+
+    def get(self, path, params, kind, endpoint=None):
+        if endpoint == "users/following":
+            if params.get("pagination_token"):
+                raise XApiError(400, "invalid pagination token")
+            self.first_pages += 1
+            if self.first_pages > 3:
+                raise AssertionError("page 1 requested again and again")
+        return super().get(path, params, kind, endpoint)
+
+
+set_meta(conn, "following_cursor", "stale")
+a4 = Always400Cli([])
+try:
+    sync_following(a4, conn)
+    check("U3 repeated 400 stops after one restart", False)
+except XApiError:
+    check("U3 repeated 400 stops after one restart", a4.first_pages == 1, a4.first_pages)
+set_meta(conn, "following_cursor", None)
+
+# =========================== Codex review round 7 ==========================================
+# ---- Y1 a 200 received but not yet written down still counts after a crash ------------------
+U.http = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"data": [tweet(1)]})))
+orig_est = U._estimate
+
+
+def crash_estimate(*a, **k):
+    raise SystemExit("simulated crash before the cost is written")
+
+
+U._estimate = crash_estimate
+try:
+    U.get("/2/tweets", {"ids": "1"}, kind="post", endpoint="y1")
+except SystemExit:
+    pass
+U._estimate = orig_est
+row = conn.execute("SELECT http_status, est_cost_usd, stage FROM api_calls WHERE endpoint='y1'").fetchone()
+check("Y1 answered-with-200 but unrecorded keeps its worst case", row["http_status"] == -1 and row["est_cost_usd"] > 0, tuple(row))
+conn.execute("UPDATE api_calls SET http_status=NULL, owner='gone:1:x' WHERE endpoint='y1'")
+release_orphans(conn, U.run_dir)
+row = conn.execute("SELECT http_status, est_cost_usd FROM api_calls WHERE endpoint='y1'").fetchone()
+check("Y1 same booking left by a dead process is kept too", tuple(row)[0] == -1 and row[1] > 0, tuple(row))
+conn.execute("DELETE FROM api_calls WHERE endpoint='y1'")
+
+# ---- Y2 threads taking the process lock for the first time at once --------------------------
+import threading  # noqa: E402
+import xbackup.xapi as xapi_mod  # noqa: E402
+fresh = pathlib.Path(tempfile.mkdtemp()) / "run"
+errs = []
+
+
+def take():
+    try:
+        xapi_mod.hold_process_lock(fresh)
+    except Exception as e:      # noqa: BLE001
+        errs.append(repr(e))
+
+
+ths = [threading.Thread(target=take) for _ in range(16)]
+[t_.start() for t_ in ths]
+[t_.join() for t_ in ths]
+check("Y2 concurrent first lock in one process: no thread fails", not errs, errs)
+
+# =========================== review 2026-11-26 =============================================
+from xbackup import db as db_mod, ingest as ingest_mod2, following as following_mod  # noqa: E402
+from xbackup.xapi import spending  # noqa: E402
+
+NOW_ = datetime.now(timezone.utc)
+
+
+def at_(dt):
+    watch.snowflake_at = lambda d: real_snow(dt) if d > dt else real_snow(d)
+
+
+# ---- Z1 changing an account's filters does not lose posts made since the last sync ----------
+with tx(conn):
+    upsert_user(conn, {"id": "91", "username": "z1", "name": "Z1"})
+tweet = lambda i, author="91": orig_tweet(i, author)  # noqa: E731
+at_(NOW_ - timedelta(hours=20)); watch.add_watch(conn, "91", "now", None)
+at_(NOW_ - timedelta(hours=18)); watch.sync_user(TimelineCli([]), conn, cfg, "91")
+p_z1 = int(real_snow(NOW_ - timedelta(hours=10))) + 7
+at_(NOW_ - timedelta(hours=2))
+prev_ = watch.filters_key(0, 0, 1)
+conn.execute("UPDATE watch_users SET include_replies=1 WHERE user_id='91'")
+watch.ensure_start(conn, "91", prev_)
+watch.snowflake_at = real_snow
+watch.sync_user(TimelineCli([p_z1]), conn, cfg, "91")
+check("Z1 post made between the last sync and a filter change is archived",
+      conn.execute("SELECT COUNT(*) FROM tweets WHERE tweet_id=?", (str(p_z1),)).fetchone()[0] == 1)
+
+# ---- Z2 turning a filter off never re-reads the history; turning one on says what it costs ---
+with tx(conn):
+    upsert_user(conn, {"id": "92", "username": "z2", "name": "Z2"})
+tweet = lambda i, author="92": orig_tweet(i, author)  # noqa: E731
+hist_ = [int(real_snow(NOW_ - timedelta(days=d))) + 7 for d in range(3, 13)]
+watch.add_watch(conn, "92", "all", None)
+watch.sync_user(TimelineCli(hist_), conn, cfg, "92")
+conn.execute("UPDATE watch_users SET keep_quotes=0 WHERE user_id='92'")
+watch.ensure_start(conn, "92", watch.filters_key(0, 0, 1))
+tz2 = TimelineCli(hist_)
+watch.sync_user(tz2, conn, cfg, "92")
+tweet = orig_tweet
+check("Z2 dropping quotes does not read the history again", not [c for c in tz2.calls if "since_id" not in c],
+      len(tz2.calls))
+pv_on = impact.preview(cfg, conn, {"watch:92:include_retweets": True})
+pv_back = impact.preview(cfg, conn, {"watch:92:keep_quotes": True})
+pv_off = impact.preview(cfg, conn, {"watch:91:keep_quotes": False})
+check("Z2 turning retweets on shows the one-off re-backfill cost", pv_on["once_usd"] > 0, pv_on["items"])
+check("Z2 back to settings fetched before / turning off: no one-off cost",
+      pv_back["once_usd"] == 0 and pv_off["once_usd"] == 0, (pv_back["once_usd"], pv_off["once_usd"]))
+
+# ---- Z3 one job at a time across processes ------------------------------------------------
+import fcntl  # noqa: E402
+other_fd = os.open(cfg.data_dir / "run" / "job.lock", os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(other_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)            # held like another process would
+os.ftruncate(other_fd, 0)
+os.pwrite(other_fd, json.dumps({"name": "bookmarks", "pid": 4242}).encode(), 0)
+try:
+    jobs.run(cfg, "media")
+    check("Z3 a job held by another process blocks this one", False)
+except jobs.JobBusy as e:
+    check("Z3 a job held by another process blocks this one", "4242" in str(e), str(e))
+check("Z3 the page shows the other process's job", (jobs.running(cfg) or {}).get("name") == "bookmarks")
+fcntl.flock(other_fd, fcntl.LOCK_UN)
+os.close(other_fd)
+check("Z3 a slot left behind by a dead process is free", jobs.running(cfg) is None)
+jobs.run(cfg, "media")
+check("Z3 after release the job runs and frees the slot", jobs.running(cfg) is None and not jobs.LOCK.locked())
+
+# ---- Z4 'today' is the local calendar day ---------------------------------------------------
+day0 = datetime.strptime(db_mod.local_day_start_utc(), "%Y-%m-%dT%H:%M:%S")
+base_ = spending(conn)["today"]
+for dt_, usd in ((day0 - timedelta(hours=1), 0.5), (day0 + timedelta(minutes=1), 0.25)):
+    conn.execute("INSERT INTO api_calls(called_at,endpoint,http_status,est_cost_usd) VALUES(?,?,200,?)",
+                 (dt_.strftime("%Y-%m-%dT%H:%M:%S.000000Z"), "z4", usd))
+check("Z4 only spending since local midnight counts as today", abs(spending(conn)["today"] - base_ - 0.25) < 1e-9)
+conn.execute("DELETE FROM api_calls WHERE endpoint='z4'")
+
+# ---- Z5 following sync keeps history and holds back wiped profiles -------------------------
+with tx(conn):
+    upsert_user(conn, {"id": "81", "username": "h81", "name": "H", "description": "hello"})
+    upsert_user(conn, {"id": "82", "username": "h82", "name": "Old"})
+
+
+class Follow2(FakeCli):
+    def get(self, path, params, kind, endpoint=None):
+        return {"data": [{"id": "81", "username": "h81", "name": "H", "description": ""},
+                         {"id": "82", "username": "h82", "name": "New"}]}
+
+
+set_meta(conn, "following_cursor", None)
+rf = following_mod.sync_following(Follow2([]), conn)
+check("Z5 a profile that looks wiped is not overwritten",
+      conn.execute("SELECT bio FROM users WHERE user_id='81'").fetchone()[0] == "hello" and rf["profiles_held"] == 1, rf)
+check("Z5 a normal change is applied and the old version kept",
+      conn.execute("SELECT display_name FROM users WHERE user_id='82'").fetchone()[0] == "New"
+      and conn.execute("SELECT COUNT(*) FROM user_profile_history WHERE user_id='82'").fetchone()[0] == 1)
+
+# ---- Z6 X's &amp; &lt; &gt; are decoded (new posts and stored ones) ------------------------
+txt = ingest_mod2._expand_text({"text": "a &amp; b &lt;3 https://t.co/x", "entities": {"urls": [
+    {"url": "https://t.co/x", "expanded_url": "https://e.com/?a=1&para=2"}]}})
+check("Z6 entities decoded, expanded URL left alone", txt == "a & b <3 https://e.com/?a=1&para=2", txt)
+with tx(conn):
+    conn.execute("INSERT INTO tweets(tweet_id,author_id,text,created_at,raw_json,first_seen_at) VALUES"
+                 "('9601','1','fish &amp; chips','2026-11-05T00:00:00.000Z','{}','x')")
+set_meta(conn, "text_unescaped", None)
+db_mod._unescape_stored_text(conn)
+check("Z6 stored text is migrated and searchable",
+      conn.execute("SELECT text FROM tweets WHERE tweet_id='9601'").fetchone()[0] == "fish & chips"
+      and conn.execute("""SELECT COUNT(*) FROM tweets_fts WHERE tweets_fts MATCH '"fish & chips"'""").fetchone()[0] == 1)
+
+# ---- Z7 a retweet is shown as the post it retweets -----------------------------------------
+with tx(conn):
+    upsert_user(conn, {"id": "83", "username": "orig", "name": "Orig"})
+    conn.execute("INSERT INTO tweets(tweet_id,author_id,text,created_at,raw_json,first_seen_at) VALUES"
+                 "('9611','83','the whole original text','2026-11-05T00:00:00.000Z','{}','x')")
+    conn.execute("INSERT INTO tweets(tweet_id,author_id,text,created_at,retweeted_id,raw_json,first_seen_at) VALUES"
+                 "('9612','1','RT @orig: the whole orig…','2026-11-06T00:00:00.000Z','9611','{}','x')")
+it_ = web._tweets_out(conn, conn.execute("SELECT t.*, 0 AS is_bookmarked FROM tweets t WHERE tweet_id='9612'"))[0]
+check("Z7 retweet shows the original text and author, marked with the retweeter",
+      it_["text"] == "the whole original text" and it_["author"]["id"] == "83" and it_["retweeted_by"]["id"] == "1"
+      and it_["id"] == "9612", it_)
+
+# ---- Z8 deleting an account locally ---------------------------------------------------------
+with tx(conn):
+    upsert_user(conn, {"id": "84", "username": "gone", "name": "Gone"})
+    for tid in ("9621", "9622"):
+        conn.execute("INSERT INTO tweets(tweet_id,author_id,text,created_at,raw_json,first_seen_at) VALUES(?,?,?,?,?,?)",
+                     (tid, "84", "x", "2026-11-05T00:00:00.000Z", "{}", "x"))
+        conn.execute("INSERT INTO tweet_sources(tweet_id,source,first_seen_at) VALUES(?,?,?)", (tid, "user", "x"))
+    conn.execute("INSERT INTO following(user_id,synced_at) VALUES('84','x')")
+watch.add_watch(conn, "84", "now", None)
+(cfg.media_dir / "avatars/84").mkdir(parents=True, exist_ok=True)
+(cfg.media_dir / "avatars/84/a.jpg").write_bytes(b"x")
+r8 = lan.delete("/api/users/84")
+check("Z8 account, its posts, task and avatars are removed; posts stay ignored",
+      r8.status_code == 200 and r8.json()["posts"] == 2
+      and not conn.execute("SELECT 1 FROM users WHERE user_id='84'").fetchone()
+      and not conn.execute("SELECT 1 FROM tweets WHERE author_id='84'").fetchone()
+      and not conn.execute("SELECT 1 FROM watch_users WHERE user_id='84'").fetchone()
+      and not conn.execute("SELECT 1 FROM user_coverage WHERE user_id='84'").fetchone()
+      and conn.execute("SELECT COUNT(*) FROM ignored_tweets WHERE tweet_id IN ('9621','9622')").fetchone()[0] == 2
+      and not (cfg.media_dir / "avatars/84").exists(), (r8.status_code, r8.text[:200]))
+
+# ---- Z9 small fixes -------------------------------------------------------------------------
+cid_ = conn.execute("INSERT INTO api_calls(called_at,endpoint,http_status,est_cost_usd) VALUES(?,?,-1,0.02)",
+                    (db_mod.now(), "z9")).lastrowid
+check("Z9 unknown-outcome request listed", any(r["id"] == cid_ for r in lan.get("/api/costs").json()["unknown"]))
+lan.post(f"/api/costs/unknown/{cid_}", json={"billed": False})
+check("Z9 settled as not billed -> no longer counted",
+      tuple(conn.execute("SELECT http_status, est_cost_usd FROM api_calls WHERE id=?", (cid_,)).fetchone()) == (-2, 0.0))
+conn.execute("DELETE FROM api_calls WHERE id=?", (cid_,))
+
+
+class GoneTweetCli(FakeCli):
+    def get(self, path, params, kind, endpoint=None):
+        return {"errors": [{"resource_id": params.get("ids"), "detail": "Could not find tweet"}]}
+
+
+try:
+    watch.resolve_target(GoneTweetCli([]), conn, "https://x.com/a/status/1234567890123")
+    check("Z9 deleted post link gives a clear error", False)
+except ValueError as e:
+    check("Z9 deleted post link gives a clear error", "拿不到" in str(e), str(e))
+
+R429 = XClient(cfg, conn)
+R429.http = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(
+    429, headers={"x-rate-limit-reset": str(int(__import__("time").time()) + 900)})))
+R429.max_wait_s = 30
+try:
+    R429.get("/2/tweets", {"ids": "1"}, kind="free", endpoint="z429")
+    check("Z9 page request gives up on a long rate-limit wait", False)
+except XApiError as e:
+    check("Z9 page request gives up on a long rate-limit wait",
+          e.status == 429 and conn.execute("SELECT http_status FROM api_calls WHERE endpoint='z429'").fetchone()[0] == 0)
+R429.close()
+
+# sessions: logout and password change end them; non-ASCII env password is not a 500
+c1 = TestClient(app, client=("192.168.1.31", 5000))
+c1.post("/api/login", json={"password": "test-pass-123"})
+tok_ = c1.cookies.get("xb_session")
+c1.post("/api/logout")
+c1b = TestClient(app, client=("192.168.1.31", 5000), cookies={"xb_session": tok_})
+check("Z9 a logged-out cookie no longer works", c1b.get("/api/tags").status_code == 401)
+c2 = TestClient(app, client=("192.168.1.32", 5000))
+c2.post("/api/login", json={"password": "test-pass-123"})
+saved_hash = get_meta(conn, "web_password_hash")
+set_meta(conn, "web_password_hash", web.hash_password("another-pass"))
+check("Z9 a password change ends existing sessions", c2.get("/api/tags").status_code == 401)
+set_meta(conn, "web_password_hash", saved_hash)
+os.environ["XB_PASSWORD"] = "中文密码"
+c3 = TestClient(app, client=("192.168.1.33", 5000))
+codes = (c3.post("/api/login", json={"password": "错的"}).status_code,
+         c3.post("/api/login", json={"password": "中文密码"}).status_code)
+os.environ.pop("XB_PASSWORD")
+check("Z9 non-ASCII password: wrong -> 401, right -> 200", codes == (401, 200), codes)
+check("Z9 the main test session survives all of this", lan.get("/api/tags").status_code == 200)
+
+# =========================== 2026-11-27 additions ===========================================
+# ---- N1 pasting links into an X folder ------------------------------------------------------
+with tx(conn):
+    conn.execute("INSERT INTO x_folders(folder_id,name,media_policy) VALUES('FI','FI','download')")
+    conn.execute("INSERT INTO x_folders(folder_id,name,media_policy) VALUES('FS','FS','skip')")
+    upsert_user(conn, {"id": "1", "username": "a", "name": "A"})
+    conn.execute("""INSERT OR IGNORE INTO tweets(tweet_id,author_id,text,created_at,raw_json,first_seen_at)
+                    VALUES('88803','1','x','2026-01-01T00:00:00.000Z','{}','2026-01-01')""")
+from xbackup.manual import parse_ids  # noqa: E402
+ids_ = parse_ids("https://x.com/a/status/88801\nhttps://x.com/b/status/88802?s=20 88803")
+pv = impact.preview(cfg, conn, {"folder_import:FI": "https://x.com/a/status/88801 88802 88803"})
+check("N1 preview counts only the posts that must be looked up",
+      len(pv["items"]) == 1 and "识别到 3 条" in pv["items"][0]["detail"] and "1 条本地已有" in pv["items"][0]["detail"]
+      and "2 条要向 X 查询" in pv["items"][0]["detail"] and pv["once_usd"] > 0, pv["items"])
+L_ = []
+r_ = sync.import_folder(FakeCli([], lookups=L_), conn, "FI", ids_)
+check("N1 only posts not stored are looked up", L_ == [["88801", "88802"]], L_)
+check("N1 all pasted posts become folder members and bookmarks",
+      conn.execute("SELECT COUNT(*) FROM tweet_x_folders WHERE folder_id='FI'").fetchone()[0] == 3
+      and conn.execute("SELECT COUNT(*) FROM bookmarks WHERE tweet_id IN ('88801','88802','88803')").fetchone()[0] == 3, r_)
+L_ = []
+sync.import_folder(FakeCli([], lookups=L_), conn, "FI", ids_)
+check("N1 importing the same links again costs nothing", L_ == [], L_)
+try:
+    sync.import_folder(FakeCli([]), conn, "FS", ids_)
+    check("N1 a 'skip' folder refuses imports", False)
+except ValueError:
+    check("N1 a 'skip' folder refuses imports", True)
+check("N1 web: skip folder -> 400, no links -> 400",
+      lan.post("/api/folders/FS/import", json={"text": "88801"}).status_code == 400
+      and lan.post("/api/folders/FI/import", json={"text": "hello"}).status_code == 400)
+with jobs.exclusive(cfg, "test"):
+    check("N1 web: busy job slot -> 409", lan.post("/api/folders/FI/import", json={"text": "88801"}).status_code == 409)
+
+# ---- N2 changing an account's backfill mode keeps what was fetched -------------------------
+with tx(conn):
+    upsert_user(conn, {"id": "40", "username": "y2", "name": "Y2", "public_metrics": {"tweet_count": 5000}})
+watch.add_watch(conn, "40", "all", None)
+bottom_ = int(conn.execute("SELECT MIN(CAST(from_id AS INTEGER)) FROM user_coverage WHERE user_id='40'").fetchone()[0])
+with tx(conn):
+    conn.execute("UPDATE user_coverage SET complete_to_start=1 WHERE user_id='40'")
+    conn.execute("UPDATE watch_users SET backfill_done=1, backfill_progress=3 WHERE user_id='40'")
+ch_ = watch.backfill_change(cfg, conn, "40", "all-max", None)
+check("N2 all -> all-max: not covered yet, previous reads subtracted", not ch_["covered"] and ch_["progress"] == 3
+      and ch_["max_posts"] == 5000 - 3, ch_)
+check("N2 all-max -> all after 'all' finished is covered", watch.backfill_change(cfg, conn, "40", "all", None)["covered"])
+pv = impact.preview(cfg, conn, {"watch_mode:40": {"mode": "all-max"}})
+check("N2 preview lists the change with a cost", len(pv["items"]) == 1 and pv["once_usd"] > 0, pv["items"])
+check("N2 preview: same mode -> no change", impact.preview(cfg, conn, {"watch_mode:40": {"mode": "all"}})["items"] == [])
+check("N2 web: count without a number -> 400",
+      lan.patch("/api/watch/40", json={"backfill_mode": "count"}).status_code == 400)
+check("N2 web: switch to all-max", lan.patch("/api/watch/40", json={"backfill_mode": "all-max"}).status_code == 200)
+w_ = conn.execute("SELECT * FROM watch_users WHERE user_id='40'").fetchone()
+check("N2 mode changed, progress kept, backfill pending again",
+      w_["backfill_mode"] == "all-max" and w_["backfill_progress"] == 3 and w_["backfill_done"] == 0, dict(w_))
+tcy = TimelineCli([bottom_ - 5000, bottom_ - 9000])
+watch.sync_user(tcy, conn, cfg, "40")
+bf_ = [c for c in tcy.calls if "since_id" not in c]
+check("N2 the backfill continues below the oldest covered post (nothing re-read)",
+      bf_ and all(int(c["until_id"]) <= bottom_ for c in bf_) and all("replies" not in (c.get("exclude") or "") for c in bf_),
+      bf_)
+check("N2 older posts are stored", {str(bottom_ - 5000), str(bottom_ - 9000)} <= {r[0] for r in conn.execute(
+      "SELECT tweet_id FROM tweets WHERE author_id='1'")} | {r[0] for r in conn.execute("SELECT tweet_id FROM tweets")})
+check("N2 web: switch to 'now' marks backfill done",
+      lan.patch("/api/watch/40", json={"backfill_mode": "now"}).status_code == 200
+      and conn.execute("SELECT backfill_done FROM watch_users WHERE user_id='40'").fetchone()[0] == 1)
+
+# ---- N3 a user's page can hide retweets / replies / quotes ---------------------------------
+with tx(conn):
+    upsert_user(conn, {"id": "41", "username": "y3", "name": "Y3"})
+    for tid_, col in (("9401", None), ("9402", "retweeted_id"), ("9403", "reply_to_id"), ("9404", "quoted_id")):
+        conn.execute("""INSERT INTO tweets(tweet_id,author_id,text,created_at,raw_json,first_seen_at)
+                        VALUES(?,?,?,?,?,?)""", (tid_, "41", "y", f"2026-02-0{tid_[-1]}T00:00:00.000Z", "{}", "2026-02-01"))
+        if col:
+            conn.execute(f"UPDATE tweets SET {col}='9499' WHERE tweet_id=?", (tid_,))
+        conn.execute("INSERT INTO tweet_sources(tweet_id,source,first_seen_at) VALUES(?,'user','2026-02-01')", (tid_,))
+ids_of = lambda q: sorted(i["id"] for i in lan.get("/api/tweets?user=41" + q).json()["items"])
+check("N3 no filter shows all four", ids_of("") == ["9401", "9402", "9403", "9404"], ids_of(""))
+check("N3 hide retweets + replies", ids_of("&hide_rt=1&hide_re=1") == ["9401", "9404"], ids_of("&hide_rt=1&hide_re=1"))
+check("N3 hide quotes", ids_of("&hide_qt=1") == ["9401", "9402", "9403"], ids_of("&hide_qt=1"))
+
+# ---- N4 media skipped by folder policy can be downloaded on request ------------------------
+with tx(conn):
+    for k_ in ("ky1", "ky2"):
+        conn.execute("""INSERT INTO media(media_key,type,remote_url,download_status,skip_reason)
+                        VALUES(?,'photo','http://127.0.0.1:9/x.jpg','skipped','policy')""", (k_,))
+        conn.execute("INSERT INTO tweet_media(tweet_id,media_key,position) VALUES('9401',?,?)", (k_, int(k_[-1])))
+with jobs.exclusive(cfg, "test"):
+    r_ = lan.post("/api/media/download", json={"keys": ["ky1", "ky2"]})
+check("N4 both queued as forced (job busy -> picked up later)", r_.status_code == 200 and r_.json() == {"queued": 2, "started": False}
+      and conn.execute("SELECT COUNT(*) FROM media WHERE media_key IN ('ky1','ky2') AND download_status='pending' "
+                       "AND skip_reason='forced'").fetchone()[0] == 2, r_.text)
+check("N4 nothing left to queue -> 404", lan.post("/api/media/download", json={"keys": ["nope"]}).status_code == 404)
+
+# ---- N5 a forced download queued while a media run is going is taken in the same run ------
+real_fetch = media._fetch
+queued_mid = []
+def fetch_and_queue(http, url, dest, cap=0):
+    if not queued_mid:
+        conn.execute("UPDATE media SET download_status='pending', skip_reason='forced' WHERE media_key='ky2'")
+        queued_mid.append(1)
+    raise RuntimeError("offline")
+media._fetch = fetch_and_queue
+conn.execute("UPDATE media SET download_status='skipped', skip_reason='policy' WHERE media_key='ky2'")
+conn.execute("UPDATE media SET download_status='done' WHERE media_key NOT IN ('ky1','ky2') AND download_status<>'done'")
+st_ = media.run_media(conn, cfg)
+media._fetch = real_fetch
+check("N5 ky2 (queued mid-run) was attempted in the same run",
+      conn.execute("SELECT download_status FROM media WHERE media_key='ky2'").fetchone()[0] == "failed", st_)
+
+# ---- N6 'sync all bookmarks' button explains what it does before spending ------------------
+pv = impact.preview(cfg, conn, {"action:bookmarks": True})
+check("N6 preview says it ignores folder settings", len(pv["items"]) == 1 and "文件夹" in pv["items"][0]["detail"], pv["items"])
+
+# ---- N7 'all-max' = full-archive search below the oldest covered post, filtered by X -------
+with tx(conn):
+    upsert_user(conn, {"id": "42", "username": "y7", "name": "Y7", "public_metrics": {"tweet_count": 1911}})
+watch.add_watch(conn, "42", "all-max", None)
+b42 = int(conn.execute("SELECT MIN(CAST(from_id AS INTEGER)) FROM user_coverage WHERE user_id='42'").fetchone()[0])
+with tx(conn):     # as left by the old all-max (timeline with exclude=retweets) that stopped early
+    conn.execute("UPDATE user_coverage SET complete_to_start=2 WHERE user_id='42'")
+    conn.execute("UPDATE watch_users SET backfill_done=1, backfill_progress=5 WHERE user_id='42'")
+check("N7 old all-max level no longer counts as covered", not watch.backfill_change(cfg, conn, "42", "all-max", None)["covered"])
+check("N7 re-applying all-max to the stopped account is offered with a cost",
+      impact.preview(cfg, conn, {"watch_mode:42": {"mode": "all-max"}})["once_usd"] > 0)
+check("N7 the old level does not resume by itself (no spending without confirmation)",
+      conn.execute("SELECT backfill_done FROM watch_users WHERE user_id='42'").fetchone()[0] == 1)
+watch.set_backfill(conn, "42", "all-max", None)
+orig7, rt7 = str(b42 - 9000), str(b42 - 4000)
+newer7 = str(b42 + 5)          # already covered: must never be asked for again
+
+class SearchCli:
+    """Fake X: the username check, the (empty) incremental timeline, and full-archive search
+    honouring until_id, -is:retweet and next_token (2 posts a page)."""
+    def __init__(self):
+        self.calls, self.job_key = [], None
+    def batch_size(self, kind, want=100):
+        return want
+    def get(self, path, params, kind, endpoint=None):
+        self.calls.append((path, dict(params)))
+        if path == "/2/users/42":
+            return {"data": {"id": "42", "username": "y7renamed", "name": "Y7"}}
+        if path.endswith("/tweets"):
+            return {"data": [], "meta": {}}
+        if path == "/2/users":
+            return {"data": []}
+        assert path == "/2/tweets/search/all", path
+        posts = [dict(tweet(newer7, "42")), dict(tweet(rt7, "42"), referenced_tweets=[{"type": "retweeted", "id": "5"}]),
+                 dict(tweet(orig7, "42"))]
+        posts = [t for t in posts if int(t["id"]) < int(params["until_id"])]
+        if "-is:retweet" in params["query"]:
+            posts = [t for t in posts if not t.get("referenced_tweets")]
+        start = int(params.get("next_token") or 0)
+        chunk = posts[start:start + 2]
+        meta = {"next_token": str(start + 2)} if start + 2 < len(posts) else {}
+        if chunk:
+            meta.update(newest_id=chunk[0]["id"], oldest_id=chunk[-1]["id"])
+        return {"data": chunk, "meta": meta}
+
+watch.SEARCH_PAUSE_S = 0
+sc7 = SearchCli()
+rep7 = watch.sync_user(sc7, conn, cfg, "42")
+srch = [p_ for path_, p_ in sc7.calls if path_ == "/2/tweets/search/all"]
+check("N7 the username is checked before searching (a renamed account would match nothing)",
+      [c[0] for c in sc7.calls].index("/2/users/42") < [c[0] for c in sc7.calls].index("/2/tweets/search/all"))
+check("N7 search query follows the account's settings, with the current username",
+      srch and srch[0]["query"] == "from:y7renamed -is:retweet -is:reply", srch and srch[0]["query"])
+check("N7 search starts below the oldest covered post (nothing covered is read again)",
+      all(int(c["until_id"]) == b42 for c in srch) and "exclude" not in srch[0], srch)
+got7 = {r[0] for r in conn.execute("SELECT tweet_id FROM tweets WHERE tweet_id IN (?,?,?)", (orig7, rt7, newer7))}
+check("N7 the original is stored; the retweet was filtered by X, not billed", got7 == {orig7}, got7)
+check("N7 finished search marks the history complete (level 4) and the backfill done",
+      conn.execute("SELECT MAX(complete_to_start) FROM user_coverage WHERE user_id='42'").fetchone()[0] == 4
+      and conn.execute("SELECT backfill_done FROM watch_users WHERE user_id='42'").fetchone()[0] == 1, rep7)
+check("N7 afterwards all-max counts as covered (re-applying costs nothing)",
+      watch.backfill_change(cfg, conn, "42", "all-max", None)["covered"])
+with tx(conn):
+    conn.execute("UPDATE watch_users SET keep_quotes=0, include_replies=1 WHERE user_id='42'")
+check("N7 quotes off / replies on change the query", watch.search_query(conn, conn.execute(
+      "SELECT * FROM watch_users WHERE user_id='42'").fetchone()) == "from:y7renamed -is:retweet -is:quote")
+with tx(conn):
+    conn.execute("UPDATE watch_users SET keep_quotes=1, include_replies=0 WHERE user_id='42'")
+check("N7 estimate bound is the account's post count", watch.estimate(cfg, {"tweet_count": 5000}, "all-max", None)["max_posts"] == 5000)
+
+# ---- N8 a history that reaches the account's creation needs no deeper backfill --------------
+with tx(conn):
+    upsert_user(conn, {"id": "43", "username": "y8", "name": "Y8", "created_at": "2024-01-01T00:00:00.000Z",
+                       "public_metrics": {"tweet_count": 900}})
+watch.add_watch(conn, "43", "all-max", None)
+early = watch.snowflake_at(datetime(2024, 1, 10, tzinfo=timezone.utc))
+with tx(conn):
+    conn.execute("UPDATE user_coverage SET from_id=?, complete_to_start=2 WHERE user_id='43'", (early,))
+    conn.execute("UPDATE watch_users SET backfill_done=1 WHERE user_id='43'")
+check("N8 reaches the account start", watch.reaches_account_start(conn, "43") is True)
+check("N8 re-applying all-max costs nothing there", watch.backfill_change(cfg, conn, "43", "all-max", None)["covered"]
+      and impact.preview(cfg, conn, {"watch_mode:43": {"mode": "all-max"}})["items"] == [])
+conn.execute("UPDATE users SET account_created_at='2020-01-01T00:00:00.000Z' WHERE user_id='42'")
+check("N8 unknown creation date -> no claim either way", watch.reaches_account_start(conn, "44") is None)
+w43 = [w for w in lan.get("/api/watch").json() if w["user_id"] in ("42", "43")]
+check("N8 watch list flags only the account with older posts missing",
+      {w["user_id"]: w["older_missing"] for w in w43} == {"42": True, "43": False}, w43 and [(w["user_id"], w["older_missing"]) for w in w43])
+
+# =========================== first-run setup ("连接 X") ======================================
+from xbackup import setup as xsetup  # noqa: E402
+import base64 as _b64  # noqa: E402
+
+good_cid = _b64.b64encode(b"AbCdEfGhIjKlMnOp:1:ci").decode().rstrip("=")
+bearer = "A" * 22 + "B" * 60
+lint_of = lambda **k: {w["field"]: w["level"] for w in xsetup.lint(k)}  # noqa: E731
+check("S1 a correct set passes the format checks", lint_of(client_id=good_cid, client_secret="s" * 50, bearer_token=bearer) == {})
+check("S1 API Key pasted as Client ID is caught", lint_of(client_id="aB3dE5fG7hI9jK1lM3nO5pQ7r", client_secret="s" * 50, bearer_token=bearer).get("client_id") == "error")
+check("S1 Bearer Token pasted as Client Secret is caught", lint_of(client_id=good_cid, client_secret=bearer, bearer_token=bearer).get("client_secret") == "error")
+check("S1 stray space is caught", lint_of(client_id=good_cid + " ", client_secret="s" * 50, bearer_token=bearer).get("client_id") == "error")
+check("S1 localhost callback warned", any(w["level"] == "warn" for w in xsetup.lint_redirect("http://localhost:8765/callback")))
+check("S2 redirect mismatch explained", "回调地址" in (xsetup.explain(400, '{"error":"invalid_request","error_description":"Value passed for the redirect uri did not match the uri of the authorization code."}', "token") or ""))
+check("S2 wrong secret explained", "Client Secret" in (xsetup.explain(401, '{"error":"unauthorized_client","error_description":"Missing valid authorization header"}', "token") or ""))
+check("S2 no credits explained", "充值" in (xsetup.explain(402, '{"title":"CreditsDepleted"}') or ""))
+check("S2 client-not-enrolled explained", "client-not-enrolled" in (xsetup.explain(403, '{"reason":"client-not-enrolled"}') or ""))
+check("S2 API errors carry the hint", "充值" in str(XApiError(402, '{"title":"CreditsDepleted"}')))
+
+# keys typed on the page: saved 600, applied at once, override the KEYS file, env wins over both
+import stat  # noqa: E402
+cfg.keys["client_id"] = "from-keys-file"
+os.environ.pop("X_CLIENT_SECRET", None)
+os.environ["X_BEARER_TOKEN"] = "from-env"
+r = xsetup.save_keys(cfg, {"client_id": good_cid, "client_secret": "s" * 50, "bearer_token": "ignored"})
+mode = stat.S_IMODE(os.stat(xsetup.app_keys_path(cfg)).st_mode)
+check("S3 saved keys are private (600) and applied", mode == 0o600 and cfg.keys["client_id"] == good_cid, oct(mode))
+check("S3 env value is not overwritten from the page", "bearer_token" not in r["changed"] and xsetup.sources(cfg)["bearer_token"] == "env")
+from xbackup.config import load_config  # noqa: E402
+saved = xsetup.load_app_keys(cfg.secrets_dir)
+check("S3 page-saved keys are read back on start", saved.get("client_id") == good_cid and saved.get("client_secret") == "s" * 50)
+os.environ.pop("X_BEARER_TOKEN", None)
+cfg.keys["bearer_token"] = bearer
+
+
+# live check: only the free balance request, with plain-language results
+def credits(status, body):
+    return httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(status, json=body)))
+
+
+items = {i["id"]: i for i in xsetup.check(cfg, conn, http=credits(200, {"data": {"total_balance": 0}}))}
+check("S4 zero balance flagged with the fix", items["bearer"]["ok"] is False and "充值" in (items["bearer"]["fix"] or ""), items["bearer"])
+items = {i["id"]: i for i in xsetup.check(cfg, conn, http=credits(401, {"title": "Unauthorized"}))}
+check("S4 bad bearer explained", items["bearer"]["ok"] is False and "Bearer Token" in (items["bearer"]["fix"] or ""), items["bearer"])
+items = {i["id"]: i for i in xsetup.check(cfg, conn, http=credits(200, {"data": {"total_balance": 5}}))}
+check("S4 healthy balance ok", items["bearer"]["ok"] is True)
+
+
+# folder list only: names, default policy, nothing downloaded
+class FolderListCli(FakeCli):
+    def get(self, path, params, kind, endpoint=None):
+        if endpoint == "bookmarks/folders":
+            self.calls.append((endpoint, dict(params)))
+            return {"data": [{"id": "fl1", "name": "New A"}, {"id": "fl2", "name": "New B"}]}
+        raise AssertionError(f"unexpected request {endpoint}")
+
+
+from xbackup.sync import fetch_folder_list  # noqa: E402
+fc_ = FolderListCli([])
+got = fetch_folder_list(fc_, conn, cfg)
+pols = dict(conn.execute("SELECT folder_id, media_policy FROM x_folders WHERE folder_id IN ('fl1','fl2')").fetchall())
+check("S5 folder list read with one request, new folders default to skip",
+      len(got) == 2 and len(fc_.calls) == 1 and set(pols.values()) == {cfg["folders"]["default_policy"]}, pols)
+conn.execute("DELETE FROM x_folders WHERE folder_id IN ('fl1','fl2')")
+
+# web: setup info never returns secret values
+info = lan.get("/api/setup").json()
+check("S6 setup page shows masked values only", good_cid not in json.dumps(info) and info["fields"]["client_id"]["masked"].startswith(good_cid[:4]))
+
+# ==== X archive import, likes and your own posts (fake archive, synthetic data only) ==========
+import io  # noqa: E402
+import zipfile as _zf  # noqa: E402
+
+from PIL import Image  # noqa: E402
+
+from xbackup import archive as xarch  # noqa: E402
+from xbackup import owned  # noqa: E402
+
+xarch._poster = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline"))   # no network for video posters
+ME = get_meta(conn, "my_user_id")
+L_NEW1, L_NEW2 = "1860000000000000001", "1860000000000000002"
+OWN1, OWN2, OWN_RT = "1870000000000000001", "1870000000000000002", "1870000000000000003"
+long_text = "这是一条很长的推文，开头三十个字以内都和 tweets.js 里的一样，" + "后面还有很多很多字。" * 40
+
+
+def js(var, items):
+    return f"window.YTD.{var}.part0 = " + json.dumps(items, ensure_ascii=False)
+
+
+def make_archive(path, account_id=ME):
+    jpg = io.BytesIO()
+    Image.new("RGB", (40, 30), (200, 10, 10)).save(jpg, "JPEG")
+    with _zf.ZipFile(path, "w") as z:
+        z.writestr("data/account.js", js("account", [{"account": {"accountId": account_id, "username": "me_test",
+                                                                   "accountDisplayName": "Me Test"}}]))
+        z.writestr("data/like.js", js("like", [
+            {"like": {"tweetId": L_NEW1, "fullText": "liked one", "expandedUrl": "https://x.com/i/web/status/" + L_NEW1}},
+            {"like": {"tweetId": L_NEW2, "fullText": "liked two"}},
+            {"like": {"tweetId": "7301", "fullText": "already stored"}}]))
+        z.writestr("data/tweets.js", js("tweets", [
+            {"tweet": {"id_str": OWN1, "full_text": "my photo https://t.co/abc", "created_at": "Mon Nov 02 10:00:00 +0000 2026",
+                       "entities": {"urls": []},
+                       "extended_entities": {"media": [{"id_str": "555", "type": "photo", "url": "https://t.co/abc",
+                                                        "media_url_https": "https://pbs.twimg.com/media/PIC1.jpg",
+                                                        "original_info": {"width": 40, "height": 30}}]}}},
+            {"tweet": {"id_str": OWN2, "full_text": long_text[:270] + "… https://t.co/x", "created_at": "Tue Nov 03 10:00:00 +0000 2026",
+                       "entities": {}}},
+            {"tweet": {"id_str": OWN_RT, "full_text": "RT @someone: hi", "created_at": "Tue Nov 03 11:00:00 +0000 2026"}}]))
+        z.writestr("data/note-tweet.js", js("noteTweet", [{"noteTweet": {"createdAt": "2026-11-03T10:00:01.000Z",
+                                                                          "core": {"text": long_text}}}]))
+        z.writestr(f"data/tweets_media/{OWN1}-PIC1.jpg", jpg.getvalue())
+        z.writestr("data/direct-messages.js", "window.YTD.direct_messages.part0 = [\"PRIVATE\"]")
+
+
+zpath = TMP / "archive-test.zip"
+make_archive(zpath)
+a_ = xarch.Archive(zpath)
+check("F1 only the allowed files are visible (direct messages never)", not any("direct" in n for n in a_.names)
+      and len(a_.names) == 5, a_.names)
+a_.close()
+
+sc = xarch.scan(cfg, conn, zpath)
+check("F2 scan counts likes, own posts (no retweets) and the fill-in cost",
+      sc["account_matches"] is True and sc["likes"]["total"] == 3 and sc["likes"]["already_full"] == 1
+      and sc["mine"]["total"] == 2 and sc["mine"]["media_files"] == 1 and sc["fill"]["posts"] == 2
+      and sc["fill"]["total_usd"] > 0, sc)
+
+other = TMP / "archive-other.zip"
+make_archive(other, account_id="123456")
+try:
+    xarch.import_archive(cfg, conn, other)
+    refused = False
+except xarch.ArchiveError:
+    refused = True
+check("F3 someone else's archive is refused, nothing stored",
+      refused and conn.execute("SELECT COUNT(*) FROM owned_items").fetchone()[0] == 0)
+
+r_imp = xarch.import_archive(cfg, conn, zpath, echo=lambda *_: None)
+parts = dict(conn.execute("SELECT tweet_id, partial FROM tweets WHERE tweet_id IN (?,?,?)", (L_NEW1, L_NEW2, "7301")).fetchall())
+check("F4 likes imported: new ones as text-only placeholders, a stored post kept as it was",
+      parts == {L_NEW1: 1, L_NEW2: 1, "7301": 0} and r_imp["likes"]["new"] == 3
+      and conn.execute("SELECT COUNT(*) FROM tweet_sources WHERE tweet_id='7301' AND source='like'").fetchone()[0] == 1, (parts, r_imp))
+own = {r["tweet_id"]: r for r in conn.execute("SELECT * FROM tweets WHERE author_id=?", (ME,))}
+med = conn.execute("SELECT * FROM media WHERE media_key='3_555'").fetchone()
+check("F4 own posts imported without the retweet, long post in full, photo copied from the zip",
+      set(own) == {OWN1, OWN2} and own[OWN2]["text"].endswith("后面还有很多很多字。")
+      and med and med["download_status"] == "done" and (cfg.media_dir / med["local_path"]).exists() and med["thumb_path"],
+      (list(own), dict(med) if med else None))
+again = xarch.import_archive(cfg, conn, zpath, echo=lambda *_: None)
+check("F5 importing the same archive again adds nothing", again["likes"]["new"] == 0 and again["mine"]["new"] == 0, again)
+
+lk = lan.get("/api/tweets?view=likes").json()["items"]
+mn = lan.get("/api/tweets?view=mine").json()["items"]
+us = lan.get("/api/users").json()
+check("F6 likes / my posts views, placeholders marked, placeholder author not listed",
+      len(lk) == 3 and sum(t["partial"] for t in lk) == 2 and {t["id"] for t in mn} == {OWN1, OWN2}
+      and not any(u["id"] == "0" for u in us), (len(lk), [t["partial"] for t in lk], len(mn)))
+st_ = lan.get("/api/status").json()["counts"]
+check("F6 status counts", st_["likes"] == 3 and st_["likes_partial"] == 2 and st_["mine"] == 2, st_)
+
+
+# sync after the import: only what is newer than the archive is paid for
+class LikesCli(FakeCli):
+    def get(self, path, params, kind, endpoint=None):
+        if endpoint.startswith("likes:"):
+            self.calls.append((endpoint, dict(params)))
+            ids = ["1890000000000000002", "1890000000000000001", L_NEW1, L_NEW2, "7301"]
+            return {"data": [tweet(i) for i in ids], "meta": {"next_token": "more"}}
+        return super().get(path, params, kind, endpoint)
+
+
+lc = LikesCli([])
+r8 = owned.sync_owned(lc, conn, cfg, "like")
+rows = conn.execute("SELECT tweet_id, seq, pending FROM owned_items WHERE kind='like' ORDER BY seq DESC").fetchall()
+check("F7 like sync stops at posts the archive already had (one page, 2 new)",
+      len(lc.calls) == 1 and r8["new"] == 2 and [r[0] for r in rows[:2]] == ["1890000000000000002", "1890000000000000001"]
+      and all(r[2] == 0 for r in rows), (lc.calls, r8, [tuple(r) for r in rows]))
+
+parts = dict(conn.execute("SELECT tweet_id, partial FROM tweets WHERE tweet_id IN (?,?)", (L_NEW1, L_NEW2)).fetchall())
+check("F7 placeholders on the synced page were filled in at no extra cost", parts == {L_NEW1: 0, L_NEW2: 0}, parts)
+
+conn.execute("UPDATE tweets SET partial=1, author_id='0' WHERE tweet_id=?", (L_NEW1,))   # a placeholder again
+fc8 = FakeCli([])
+r9 = owned.fill_partial(fc8, conn)
+check("F8 fill-in looks up only the placeholders and replaces them",
+      fc8.lookups == [[L_NEW1]] and conn.execute("SELECT partial, author_id FROM tweets WHERE tweet_id=?", (L_NEW1,)).fetchone()[:] == (0, "1"),
+      fc8.lookups)
+
+lan.delete(f"/api/tweets/{L_NEW2}")
+check("F9 deleting a liked post removes it from the likes list",
+      not conn.execute("SELECT 1 FROM owned_items WHERE tweet_id=?", (L_NEW2,)).fetchone())
+
+# missing like.read: the like sync refuses before paying for anything
+tok_path = cfg.secrets_dir / "tokens.json"
+had_tok = tok_path.read_text() if tok_path.exists() else None
+tok_path.write_text(json.dumps({"access_token": "x", "scope": "tweet.read users.read bookmark.read offline.access"}))
+lc2 = LikesCli([])
+try:
+    owned.sync_owned(lc2, conn, cfg, "like")
+    stopped = False
+except RuntimeError:
+    stopped = True
+check("F10 like sync without like.read stops with a re-authorize hint, no requests",
+      stopped and not lc2.calls and "like.read" in lan.get("/api/status").json()["missing_scopes"])
+if had_tok is None:
+    tok_path.unlink()
+else:
+    tok_path.write_text(had_tok)
+
+# web upload: name sanitized, stays in data/import, scan works, delete works
+up = lan.put("/api/import/upload?name=../../evil name.zip", content=zpath.read_bytes())
+nm = up.json().get("name", "")
+check("F11 upload keeps the file inside data/import with a safe name",
+      up.status_code == 200 and "/" not in nm and (cfg.data_dir / "import" / nm).exists(), up.text[:200])
+sc2 = lan.post("/api/import/scan", json={"file": nm})
+check("F11 scan of the uploaded file", sc2.status_code == 200 and sc2.json()["likes"]["total"] == 3, sc2.text[:200])
+check("F11 a non-archive is rejected with a message",
+      lan.put("/api/import/upload?name=junk.zip", content=b"nope").status_code == 200
+      and lan.post("/api/import/scan", json={"file": "junk.zip"}).status_code == 400)
+lan.delete(f"/api/import/files/{nm}")
+lan.delete("/api/import/files/junk.zip")
+check("F11 delete removes the zip", not list((cfg.data_dir / "import").glob("*.zip")))
+
+# ==== sidebar layout: stored on the server, required entries stay ==========================
+r_sb = lan.put("/api/sidebar", json={"items": [
+    {"id": "likes", "hidden": False, "icon": "😀😀😀"}, {"id": "all", "hidden": True},
+    {"id": "tasks", "hidden": True}, {"id": "nope"}, {"id": "likes"}, {"id": "tags", "hidden": True, "icon": "x"}]})
+sb = r_sb.json()["items"]
+ids = [x["id"] for x in sb]
+by = {x["id"]: x for x in sb}
+check("D1 order kept, unknown / repeated ids dropped, missing ones added",
+      ids[:2] == ["likes", "all"] and len(ids) == len(set(ids)) == 12 and "nope" not in ids, ids)
+check("D1 icon trimmed to 2 characters, sections have none", by["likes"]["icon"] == "😀😀" and by["tags"]["icon"] is None, by["likes"])
+check("D1 setup and tasks cannot be hidden", by["tasks"]["hidden"] is False and by["all"]["hidden"] is True)
+check("D1 groups stay together (browse, sections, manage)",
+      ids.index("costs") > ids.index("tags") > ids.index("mine"), ids)
+check("D2 every device gets the same layout", lan.get("/api/status").json()["sidebar"] == sb)
+lan.put("/api/sidebar", json={})
+check("D2 reset restores the default", lan.get("/api/status").json()["sidebar"][0] == {"id": "all", "hidden": False, "icon": None})
+
+print()
+failed = [n for n, ok in results if not ok]
+print(f"{len(results) - len(failed)}/{len(results)} passed")
+for n in failed:
+    print("FAILED:", n)
+sys.exit(1 if failed else 0)

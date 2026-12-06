@@ -1,0 +1,376 @@
+"""Bookmark + X bookmark-folder sync jobs."""
+from __future__ import annotations
+
+import math
+from datetime import datetime, timezone
+
+from .db import get_meta, now, set_meta, tx
+import json
+
+from .ingest import ingest_payload, resolve, stash, unstash
+from .log import kv, log
+from .xapi import TWEET_PARAMS, XApiError, XClient
+
+# Bookmark order numbers. Each run numbers its items downward from (top + SEQ_SPAN), newest
+# first, so a run can write page by page without knowing how many new items will follow,
+# and every later run still sorts above every earlier one. X shows at most 800 bookmarks.
+SEQ_SPAN = 100_000
+UNAVAILABLE_RETRY_DAYS = 7
+
+
+def _state(conn, job: str, status: str, error: str | None = None, newest: str | None = None,
+           cursor: str | None = "keep") -> None:
+    conn.execute(
+        """INSERT INTO sync_state(job_key,newest_id,last_run_at,last_status,last_error) VALUES(?,?,?,?,?)
+           ON CONFLICT(job_key) DO UPDATE SET newest_id=COALESCE(excluded.newest_id,newest_id),
+           last_run_at=excluded.last_run_at,last_status=excluded.last_status,last_error=excluded.last_error""",
+        (job, newest, now(), status, error),
+    )
+    if cursor != "keep":
+        conn.execute("UPDATE sync_state SET cursor=? WHERE job_key=?", (cursor, job))
+
+
+def _add_bookmark(conn, tid: str, seq: int | None, origin: str, pending: bool = False) -> bool:
+    """origin: backfill (first import) | incremental (daily sync) | folder (found via a folder).
+    pending: written by a daily run that has not finished; such rows are not 'known' yet."""
+    if not conn.execute("SELECT 1 FROM tweets WHERE tweet_id=?", (tid,)).fetchone():
+        return False  # ignored locally
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO bookmarks(tweet_id,seq,bookmarked_at,is_estimated,origin,pending) VALUES(?,?,?,1,?,?)",
+        (tid, seq, now(), origin, int(pending)),
+    )
+    if cur.rowcount == 0 and seq is not None:
+        conn.execute("UPDATE bookmarks SET seq=?, pending=? WHERE tweet_id=? AND seq IS NULL", (seq, int(pending), tid))
+    return cur.rowcount > 0
+
+
+def finish_payload(cli: XClient, conn, pid: int) -> int:
+    """Second half of handling a paid response: look up missing authors / quoted posts, then
+    store the posts and the bookmark rows the page planned. Used right after a request and,
+    for responses left over from an interrupted run, by replay_pending(). Returns how many
+    new bookmark rows were written."""
+    r = conn.execute("SELECT * FROM pending_payloads WHERE id=?", (pid,)).fetchone()
+    if not r:
+        return 0
+    j = json.loads(r["payload"])
+    prog = json.loads(r["progress"] or "{}")
+    resolve(cli, conn, j)
+    added = 0
+    with tx(conn):
+        posts = ingest_payload(conn, j, r["source"], r["source_ref"])
+        if prog.get("bookmarks") is not None:
+            for tid, seq, pending in prog["bookmarks"]:
+                added += _add_bookmark(conn, tid, seq, prog.get("origin", "incremental"),
+                                       pending=pending and not prog.get("complete"))
+            if prog.get("complete"):
+                # this page ended a pass (known bookmark reached / no more pages): everything the
+                # unfinished runs wrote is now covered, so it counts as known from here on
+                conn.execute("UPDATE bookmarks SET pending=0 WHERE pending=1")
+        elif prog.get("owned") is not None:
+            kind = prog["kind"]
+            for tid, seq, pending in prog["owned"]:
+                conn.execute(
+                    """INSERT INTO owned_items(kind,tweet_id,seq,origin,pending,seen_at) VALUES(?,?,?,'api',?,?)
+                       ON CONFLICT(kind,tweet_id) DO NOTHING""",
+                    (kind, tid, seq, int(bool(pending) and not prog.get("complete")), now()))
+            if prog.get("complete"):
+                conn.execute("UPDATE owned_items SET pending=0 WHERE kind=? AND pending=1", (kind,))
+        elif r["bookmark_origin"]:
+            for t in posts:
+                added += _add_bookmark(conn, t["id"], None, r["bookmark_origin"])
+        unstash(conn, pid)
+    return added
+
+
+def replay_pending(cli: XClient, conn) -> int:
+    """Finish responses that were paid for but not stored last time (no new request for the
+    posts themselves; their page progress was already saved with them)."""
+    rows = conn.execute("SELECT id FROM pending_payloads ORDER BY id").fetchall()
+    for r in rows:
+        finish_payload(cli, conn, r["id"])
+    if rows:
+        log.info(kv("pending.replayed", payloads=len(rows)))
+    return len(rows)
+
+
+def auto_page_size(conn, stop_after: int) -> int:
+    """Expected new bookmarks since the last run (recent daily rate x days elapsed) plus the
+    known ones we need to see before stopping. Every returned bookmark is billed with its
+    media, so reading one right-sized page beats reading 20 + 40."""
+    from .impact import _new_bookmarks_per_day
+    st = conn.execute("SELECT last_run_at FROM sync_state WHERE job_key='bookmarks'").fetchone()
+    days = 1.0
+    if st and st["last_run_at"]:
+        last = datetime.fromisoformat(st["last_run_at"].replace("Z", "+00:00"))
+        days = max(0.1, (datetime.now(timezone.utc) - last).total_seconds() / 86400)
+    expected = _new_bookmarks_per_day(conn) * days
+    return max(5, min(100, math.ceil(expected * 1.15) + stop_after))
+
+
+def _backfill_done(conn) -> bool:
+    v = get_meta(conn, "bookmarks_backfill_done")
+    if v is None:
+        # databases from before this flag: a finished import has numbered bookmarks and no cursor
+        st = conn.execute("SELECT cursor FROM sync_state WHERE job_key='bookmarks'").fetchone()
+        has_seq = conn.execute("SELECT 1 FROM bookmarks WHERE seq IS NOT NULL LIMIT 1").fetchone()
+        if has_seq and not (st and st["cursor"]):
+            set_meta(conn, "bookmarks_backfill_done", 1)
+            return True
+        return False
+    return v == "1"
+
+
+def sync_bookmarks(cli: XClient, conn, cfg) -> dict:
+    """Newest-first paging. For every page, the response and the progress it makes (resume
+    cursor, bookmark numbering, stop state) are saved in one transaction *before* the
+    follow-up lookups, so nothing paid for is requested twice:
+
+    * first import: resumes from its saved cursor;
+    * daily sync: if a run was cut short (e.g. the daily budget ran out), the next run first
+      continues that run from its saved cursor, then checks the newest page for new bookmarks.
+      Bookmarks written by an unfinished run are 'pending' and never count as already known."""
+    job = "bookmarks"
+    bcfg = cfg["bookmarks"]
+    uid = cli.me()
+    backfill = not _backfill_done(conn)
+    stop_after = bcfg["stop_after_known"]
+    origin = "backfill" if backfill else "incremental"
+    totals = {"pages": 0, "seen": 0, "new": 0}
+    newest = None
+
+    def run_pass(token, next_seq, streak, size, label):
+        nonlocal newest
+        while True:
+            params = {**TWEET_PARAMS, "max_results": size}
+            if token:
+                params["pagination_token"] = token
+            j = cli.get(f"/2/users/{uid}/bookmarks", params, kind="owned", endpoint=f"bookmarks:{label}")
+            totals["pages"] += 1
+            nxt = (j.get("meta") or {}).get("next_token")
+            plan, stop = [], False
+            for t in j.get("data") or []:
+                totals["seen"] += 1
+                if conn.execute("SELECT 1 FROM ignored_tweets WHERE tweet_id=?", (t["id"],)).fetchone():
+                    continue
+                known = conn.execute("SELECT seq, pending FROM bookmarks WHERE tweet_id=?", (t["id"],)).fetchone()
+                if not backfill and known is not None and known["pending"]:
+                    # saved by an unfinished daily run: not a reason to stop; number below it
+                    streak = 0
+                    next_seq = min(next_seq, known["seq"] - 1)
+                    continue
+                if known is not None and known["seq"] is not None:
+                    streak += 1
+                    if not backfill and streak >= stop_after:
+                        stop = True
+                        break
+                else:
+                    streak = 0
+                    newest = newest or t["id"]
+                    plan.append([t["id"], next_seq, not backfill])
+                    next_seq -= 1
+            done = stop or not nxt
+            saved_state = None if done else json.dumps({"token": nxt, "next_seq": next_seq, "streak": streak})
+
+            def progress(c):
+                if backfill:
+                    _state(c, job, "running", cursor=None if done else nxt)
+                    if done:     # every page of the first import has been received (and stored)
+                        set_meta(c, "bookmarks_backfill_done", 1)
+                else:
+                    set_meta(c, "bookmarks_inc_resume", saved_state)
+            pid = stash(conn, j, "bookmark", progress={"origin": origin, "bookmarks": plan, "complete": done},
+                        also=progress)
+            totals["new"] += finish_payload(cli, conn, pid)
+            if done:
+                return
+            token = nxt
+            if not backfill:
+                size = min(100, size * 2)
+
+    try:
+        if backfill:
+            st = conn.execute("SELECT cursor FROM sync_state WHERE job_key=?", (job,)).fetchone()
+            token = st["cursor"] if st else None
+            low = conn.execute("SELECT MIN(seq) FROM bookmarks WHERE origin='backfill'").fetchone()[0]
+            first = bcfg["backfill_page_size"]
+            run_pass(token, (low - 1) if low is not None else SEQ_SPAN, 0, first, "import")
+            resumed = bool(token)
+        else:
+            first = bcfg["first_page_size"] or auto_page_size(conn, stop_after)
+            saved = get_meta(conn, "bookmarks_inc_resume")
+            resumed = bool(saved)
+            if saved:
+                s = json.loads(saved)
+                try:
+                    run_pass(s["token"], s["next_seq"], s["streak"], 100, "resume")
+                except XApiError as e:
+                    if e.status != 400:
+                        raise
+                    log.warning(kv("bookmarks.resume_token_rejected", status=e.status))
+                    set_meta(conn, "bookmarks_inc_resume", None)
+            top = conn.execute("SELECT COALESCE(MAX(seq),0) FROM bookmarks").fetchone()[0]
+            run_pass(None, top + SEQ_SPAN, 0, first, "new")
+        with tx(conn):
+            if backfill:
+                set_meta(conn, "bookmarks_backfill_done", 1)
+            conn.execute("UPDATE bookmarks SET pending=0 WHERE pending=1")    # every pass completed
+            set_meta(conn, "bookmarks_inc_resume", None)
+            _state(conn, job, "ok", newest=newest, cursor=None)
+        log.info(kv("bookmarks.sync", backfill=backfill, resumed=resumed, first_page=first, **totals))
+        return {**totals, "backfill": backfill, "resumed": resumed, "first_page": first}
+    except Exception as e:
+        _state(conn, job, "error", str(e)[:500])
+        raise
+
+
+def _folder_ids(cli: XClient, uid: str, fid: str) -> list[str]:
+    ids, token = [], None
+    while True:
+        params = {"max_results": 100}
+        if token:
+            params["pagination_token"] = token
+        j = cli.get(f"/2/users/{uid}/bookmarks/folders/{fid}", params, kind="folder",
+                    endpoint="bookmarks/folder_posts")
+        ids += [x["id"] for x in j.get("data") or []]
+        token = (j.get("meta") or {}).get("next_token")
+        if not token:
+            return ids
+
+
+def hydrate(cli: XClient, conn, ids: list[str], source: str, *, as_bookmark: bool) -> dict:
+    """Look up posts by id (100 per request), skipping ones already stored, ignored, or found
+    unavailable (deleted/protected) within the last week."""
+    missing = [
+        i for i in dict.fromkeys(ids)
+        if not conn.execute(
+            """SELECT 1 FROM tweets WHERE tweet_id=? AND partial=0 UNION SELECT 1 FROM ignored_tweets WHERE tweet_id=?
+               UNION SELECT 1 FROM unavailable_tweets WHERE tweet_id=? AND checked_at > datetime('now', ?)""",
+            (i, i, i, f"-{UNAVAILABLE_RETRY_DAYS} days"),
+        ).fetchone()
+    ]
+    got, errors, k = 0, 0, 0
+    while k < len(missing):
+        batch = missing[k:k + cli.batch_size("post")]
+        k += len(batch)
+        j = cli.get("/2/tweets", {**TWEET_PARAMS, "ids": ",".join(batch)}, kind="post",
+                    endpoint="tweets/lookup")
+        errs = [e for e in j.get("errors") or [] if (e.get("resource_id") or e.get("value")) in batch]
+        errors += len(errs)
+        pid = stash(conn, j, source, bookmark_origin="folder" if as_bookmark else None)
+        resolve(cli, conn, j)
+        with tx(conn):
+            unstash(conn, pid)
+            for e in errs:
+                conn.execute(
+                    """INSERT INTO unavailable_tweets(tweet_id,reason,checked_at) VALUES(?,?,datetime('now'))
+                       ON CONFLICT(tweet_id) DO UPDATE SET reason=excluded.reason, checked_at=excluded.checked_at""",
+                    (e.get("resource_id") or e.get("value"), (e.get("title") or e.get("detail") or "")[:200]))
+            for t in ingest_payload(conn, j, source):
+                got += 1
+                conn.execute("DELETE FROM unavailable_tweets WHERE tweet_id=?", (t["id"],))
+                if as_bookmark:
+                    _add_bookmark(conn, t["id"], None, "folder")
+    # already-stored posts that are bookmarked via a folder still need a bookmarks row
+    if as_bookmark:
+        with tx(conn):
+            for i in ids:
+                _add_bookmark(conn, i, None, "folder")
+    return {"requested": len(missing), "fetched": got, "unavailable": errors}
+
+
+def fetch_folder_list(cli: XClient, conn, cfg) -> list[dict]:
+    """Read the account's bookmark folders from X (names and ids only) and mirror them locally.
+    New folders get the default policy ("skip" unless changed), so nothing is downloaded."""
+    uid = cli.me()
+    folders, token = [], None
+    while True:
+        params = {"max_results": 100}
+        if token:
+            params["pagination_token"] = token
+        j = cli.get(f"/2/users/{uid}/bookmarks/folders", params, kind="folder", endpoint="bookmarks/folders")
+        folders += j.get("data") or []
+        token = (j.get("meta") or {}).get("next_token")
+        if not token:
+            break
+    default = cfg["folders"]["default_policy"]
+    ts = now()
+    with tx(conn):
+        for f in folders:
+            conn.execute(
+                """INSERT INTO x_folders(folder_id,name,media_policy) VALUES(?,?,?)
+                   ON CONFLICT(folder_id) DO UPDATE SET name=excluded.name, removed_at=NULL""",
+                (f["id"], f["name"], default),
+            )
+        live = {f["id"] for f in folders}
+        for row in conn.execute("SELECT folder_id FROM x_folders WHERE removed_at IS NULL").fetchall():
+            if row["folder_id"] not in live:
+                conn.execute("UPDATE x_folders SET removed_at=? WHERE folder_id=?", (ts, row["folder_id"]))
+        _state(conn, "folders_list", "ok")
+    log.info(kv("folders.list", count=len(folders)))
+    return folders
+
+
+def sync_folders(cli: XClient, conn, cfg, only: list[str] | None = None, do_hydrate: bool = True) -> dict:
+    """Mirror X bookmark folders. Membership (ids only) is fetched for every selected folder
+    so media policy can be decided; content is hydrated only for non-skip folders."""
+    job = "folders"
+    uid = cli.me()
+    fetch_folder_list(cli, conn, cfg)
+    ts = now()
+    report = {}
+    rows = conn.execute("SELECT * FROM x_folders WHERE removed_at IS NULL ORDER BY name").fetchall()
+    for f in rows:
+        if only and f["name"] not in only:
+            continue
+        # The endpoint returns only the newest 20 ids (newest first, max_results ignored, no
+        # pagination; verified 2026-11-25). So membership is append-only: never delete what
+        # we saw earlier, and warn when none of the 20 were known (older ones may be missed).
+        ids = _folder_ids(cli, uid, f["folder_id"])
+        known = {r[0] for r in conn.execute(
+            "SELECT tweet_id FROM tweet_x_folders WHERE folder_id=?", (f["folder_id"],))}
+        fresh = [i for i in ids if i not in known]
+        overflow = bool(known) and len(ids) >= 20 and not (set(ids) & known)
+        with tx(conn):
+            conn.executemany(
+                "INSERT OR IGNORE INTO tweet_x_folders(tweet_id,folder_id,position,seen_at) VALUES(?,?,?,?)",
+                [(tid, f["folder_id"], pos, ts) for pos, tid in enumerate(ids)],
+            )
+            total = conn.execute("SELECT COUNT(*) FROM tweet_x_folders WHERE folder_id=?",
+                                 (f["folder_id"],)).fetchone()[0]
+            conn.execute("UPDATE x_folders SET item_count=?, last_synced_at=? WHERE folder_id=?",
+                         (total, ts, f["folder_id"]))
+        r = {"policy": f["media_policy"], "returned": len(ids), "new": len(fresh),
+             "known_total": total, "possible_gap": overflow}
+        if do_hydrate and f["media_policy"] != "skip":
+            # every member we know of but have no content for: new ids, plus ids recorded while
+            # this folder was set to "skip" (hydrate() skips stored/ignored/recently-unavailable)
+            members = [r_[0] for r_ in conn.execute(
+                "SELECT tweet_id FROM tweet_x_folders WHERE folder_id=? ORDER BY seen_at DESC, position",
+                (f["folder_id"],))]
+            r.update(hydrate(cli, conn, members, "bookmark", as_bookmark=True))
+        report[f["name"]] = r
+    _state(conn, job, "ok")
+    return report
+
+
+def import_folder(cli: XClient, conn, fid: str, ids: list[str]) -> dict:
+    """Add pasted posts to an X folder's known members, then fetch the ones not stored yet
+    (the folder endpoint itself only ever shows the newest 20). Members are written first, so
+    if a budget gate stops the look-ups halfway, the next folder check fetches the rest."""
+    f = conn.execute("SELECT * FROM x_folders WHERE folder_id=?", (fid,)).fetchone()
+    if not f:
+        raise ValueError("unknown folder")
+    if f["media_policy"] == "skip":
+        raise ValueError("这个文件夹设为「跳过」，先改成「下载」或「只存文字」再导入")
+    ts = now()
+    with tx(conn):
+        before = conn.execute("SELECT COUNT(*) FROM tweet_x_folders WHERE folder_id=?", (fid,)).fetchone()[0]
+        # position NULL: not seen in the folder listing itself (that gives 0..19 for the newest)
+        conn.executemany("INSERT OR IGNORE INTO tweet_x_folders(tweet_id,folder_id,position,seen_at) VALUES(?,?,NULL,?)",
+                         [(i, fid, ts) for i in ids])
+        total = conn.execute("SELECT COUNT(*) FROM tweet_x_folders WHERE folder_id=?", (fid,)).fetchone()[0]
+        conn.execute("UPDATE x_folders SET item_count=? WHERE folder_id=?", (total, fid))
+    r = hydrate(cli, conn, ids, "bookmark", as_bookmark=True)
+    out = {"folder": f["name"], "pasted": len(ids), "new_members": total - before, **r}
+    log.info(kv("folders.import", folder_id=fid, **{k: v for k, v in out.items() if k != "folder"}))
+    return out

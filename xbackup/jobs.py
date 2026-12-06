@@ -1,0 +1,327 @@
+"""Job runner shared by the CLI, the web UI and the daily scheduler."""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+
+from . import settings
+from .db import connect, get_meta, now, set_meta
+from .log import kv, log
+from .media import run_media
+from .sync import import_folder, replay_pending, sync_bookmarks, sync_folders
+from .watch import sync_all_users, sync_user
+from .xapi import XClient
+
+class JobBusy(RuntimeError):
+    """Another job holds the lock; nothing was started."""
+
+
+LOCK = threading.Lock()          # one job at a time in this process...
+CURRENT: dict = {}               # what this process's job is, for the UI
+
+
+# ...and across processes: the web server (page buttons + scheduler) and CLI commands share
+# data/run/job.lock, so two syncs never page through the same bookmarks and pay twice.
+def _slot_path(cfg):
+    return cfg.data_dir / "run" / "job.lock"
+
+
+def _holder(fd) -> dict:
+    try:
+        return json.loads(os.pread(fd, 4096, 0) or b"{}")
+    except (OSError, ValueError):
+        return {}
+
+
+def acquire(cfg, name: str) -> int:
+    """Take the job slot or raise JobBusy. Returns the handle to pass to release()."""
+    if not LOCK.acquire(blocking=False):
+        raise JobBusy(f"another job is running: {CURRENT.get('name')}")
+    try:
+        path = _slot_path(cfg)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            other = _holder(fd)
+            os.close(fd)
+            raise JobBusy(f"another process is running a job: {other.get('name', '?')} (pid {other.get('pid', '?')})")
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, json.dumps({"name": name, "pid": os.getpid(), "started_at": now()}).encode(), 0)
+    except BaseException:
+        LOCK.release()
+        raise
+    CURRENT.clear()
+    CURRENT.update(name=name, started_at=now(), step=None)
+    return fd
+
+
+def release(fd: int) -> None:
+    CURRENT.clear()
+    try:
+        os.ftruncate(fd, 0)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+        LOCK.release()
+
+
+@contextmanager
+def exclusive(cfg, name: str):
+    """with exclusive(cfg, 'bookmarks'): ...   (CLI commands that sync outside run())"""
+    fd = acquire(cfg, name)
+    try:
+        yield
+    finally:
+        release(fd)
+
+
+def elsewhere(cfg) -> dict | None:
+    """The job another process is running right now, if any."""
+    if LOCK.locked():
+        return None
+    path = _slot_path(cfg)
+    if not path.exists() or path.stat().st_size == 0:     # released slots are emptied
+        return None
+    fd = os.open(path, os.O_RDWR)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return _holder(fd) or {"name": "?"}
+        fcntl.flock(fd, fcntl.LOCK_UN)                      # left behind by a process that died
+        return None
+    finally:
+        os.close(fd)
+
+
+def running(cfg) -> dict | None:
+    """What is running, in this process or another one (for the UI)."""
+    return dict(CURRENT) if CURRENT else elsewhere(cfg)
+
+
+@contextmanager
+def job(cfg, conn, key: str):
+    """Preflight gates, job_runs row, balance before/after, cost reconciliation."""
+    settings.apply(cfg, conn)
+    cli = XClient(cfg, conn, job_key=key)
+    first_call = conn.execute("SELECT COALESCE(MAX(id),0)+1 FROM api_calls").fetchone()[0]
+    run_id = conn.execute("INSERT INTO job_runs(job_key,started_at,status,first_call_id) VALUES(?,?,?,?)",
+                          (key, now(), "running", first_call)).lastrowid
+    log.info(kv("job.start", job=key, run=run_id))
+    status, err, summary = "ok", None, {}
+    try:
+        bal = cli.preflight()
+        conn.execute("UPDATE job_runs SET balance_before=? WHERE id=?", (bal, run_id))
+        recovered = replay_pending(cli, conn)      # paid pages left over from an interrupted run
+        if recovered:
+            summary["recovered_payloads"] = recovered
+        yield cli, summary
+    except Exception as e:
+        status = "halted" if type(e).__name__ == "BudgetHalt" else "error"
+        err = f"{type(e).__name__}: {e}"[:1000]
+        raise
+    finally:
+        est = conn.execute("SELECT COALESCE(SUM(est_cost_usd),0) FROM api_calls WHERE id>=?",
+                           (first_call,)).fetchone()[0]
+        try:
+            after = cli.balance()
+        except Exception:
+            after = None
+        conn.execute(
+            """UPDATE job_runs SET finished_at=?, status=?, balance_after=?, est_cost_usd=?,
+               summary_json=?, error=? WHERE id=?""",
+            (now(), status, after, est, json.dumps(summary, ensure_ascii=False, default=str), err, run_id))
+        log.info(kv("job.end", job=key, run=run_id, status=status, est_usd=round(est, 4),
+                    balance_after=after, error=err))
+        cli.close()
+
+
+BACKUP_KEEP = 7
+
+
+def backup_db(cfg) -> str:
+    """Consistent SQLite snapshot (online backup API, safe while the app runs) to
+    data/backup/xb-YYYYMMDD.db; keeps the newest BACKUP_KEEP daily files."""
+    import sqlite3
+    d = cfg.backup_dir
+    d.mkdir(parents=True, exist_ok=True)
+    dest = d / f"xb-{datetime.now().strftime('%Y%m%d')}.db"
+    tmp = dest.with_suffix(".tmp")
+    src = sqlite3.connect(cfg.db_path)
+    out = sqlite3.connect(tmp)
+    try:
+        src.backup(out)
+    finally:
+        out.close()
+        src.close()
+    tmp.replace(dest)
+    daily = sorted(d.glob("xb-[0-9]*.db"))
+    for old in daily[:-BACKUP_KEEP]:
+        old.unlink()
+    log.info(kv("backup.done", file=dest.name, kept=min(len(daily), BACKUP_KEEP)))
+    return str(dest)
+
+
+def folders_due(cfg, conn) -> bool:
+    row = conn.execute("SELECT last_run_at FROM sync_state WHERE job_key='folders'").fetchone()
+    every = float(cfg["folders"].get("check_every_days") or 1)
+    if row is None or not row["last_run_at"]:
+        return True
+    last = datetime.fromisoformat(row["last_run_at"].replace("Z", "+00:00"))
+    return datetime.now(timezone.utc) - last >= timedelta(days=every) - timedelta(hours=1)
+
+
+def run(cfg, name: str, conn=None, *, _slot: int | None = None, **kw) -> dict:
+    """name: daily | bookmarks | folders | users | user | folder-import | following | media |
+    likes | mine | likes-fill | import (file=, likes=, mine=, fill=, fill_limit=).
+    Raises JobBusy if busy.
+    _slot: a slot already taken with acquire() (run_in_background); released at the end."""
+    fd = _slot if _slot is not None else acquire(cfg, name)
+    own = conn is None
+    try:
+        conn = conn or connect(cfg.db_path)
+    except BaseException:
+        release(fd)
+        raise
+    try:
+        settings.apply(cfg, conn)
+        out: dict = {}
+        if name == "media":
+            CURRENT["step"] = "media"
+            out["media"] = run_media(conn, cfg)
+            return out
+        if name == "import":
+            # reading the zip costs nothing; only the optional fill-in below calls the API
+            from .archive import import_archive, import_dir
+            CURRENT["step"] = "import"
+            out["import"] = import_archive(cfg, conn, import_dir(cfg) / kw["file"],
+                                           likes=kw.get("likes", True), mine=kw.get("mine", True),
+                                           echo=lambda *_: None)
+            if not kw.get("fill"):
+                CURRENT["step"] = "media"
+                out["media"] = run_media(conn, cfg)
+                return out
+            name = "likes-fill"
+        with job(cfg, conn, name) as (cli, s):
+            # daily runs only sync all bookmarks when the user turned that on; the explicit
+            # "只同步书签" button always runs
+            if name == "bookmarks" or (name == "daily" and cfg["bookmarks"].get("enabled")):
+                CURRENT["step"] = "bookmarks"
+                s["bookmarks"] = sync_bookmarks(cli, conn, cfg)
+            elif name == "daily":
+                s["bookmarks"] = "off"
+            if name == "folders" or (name == "daily" and folders_due(cfg, conn)):
+                CURRENT["step"] = "folders"
+                cli.job_key = name
+                s["folders"] = sync_folders(cli, conn, cfg, only=kw.get("only"))
+            if name in ("daily", "users"):
+                CURRENT["step"] = "accounts"
+                s["users"] = sync_all_users(cli, conn, cfg)
+            if name == "user":
+                CURRENT["step"] = "account"
+                s["user"] = sync_user(cli, conn, cfg, kw["user_id"])
+            if name == "folder-import":
+                CURRENT["step"] = "folders"
+                s["folder_import"] = import_folder(cli, conn, kw["folder_id"], kw["ids"])
+            if name == "likes" or (name == "daily" and cfg["likes"].get("enabled")):
+                from .owned import sync_owned
+                CURRENT["step"] = "likes"
+                s["likes"] = sync_owned(cli, conn, cfg, "like")
+            if name == "mine" or (name == "daily" and cfg["mine"].get("enabled")):
+                from .owned import sync_owned
+                CURRENT["step"] = "mine"
+                s["mine"] = sync_owned(cli, conn, cfg, "mine")
+            if name == "likes-fill":
+                from .owned import fill_partial
+                CURRENT["step"] = "likes-fill"
+                s["likes_fill"] = fill_partial(cli, conn, kw.get("fill_limit"))
+            if name == "following":
+                from .following import sync_following
+                CURRENT["step"] = "following"
+                s["following"] = sync_following(cli, conn)
+            out.update(s)
+        if name in ("daily", "bookmarks", "folders", "users", "user", "folder-import", "likes", "mine", "likes-fill"):
+            CURRENT["step"] = "media"
+            out["media"] = run_media(conn, cfg)
+        return out
+    finally:
+        if name == "daily":
+            # back up every day, also when the sync stopped at a budget gate or an API error
+            CURRENT["step"] = "backup"
+            try:
+                backup_db(cfg)
+            except Exception as e:      # a failed backup must not hide the sync's own error
+                log.error(kv("backup.failed", error=str(e)[:300]))
+        try:
+            if own:
+                conn.close()
+        finally:
+            release(fd)
+
+
+def run_in_background(cfg, name: str, **kw) -> None:
+    """Takes the job slot here (JobBusy is raised to the caller right away), then runs."""
+    fd = acquire(cfg, name)
+
+    def target():
+        try:
+            run(cfg, name, _slot=fd, **kw)
+        except Exception as e:
+            log.error(kv("job.failed", job=name, error=f"{type(e).__name__}: {e}"[:500]))
+
+    try:
+        threading.Thread(target=target, name=f"job-{name}", daemon=True).start()
+    except BaseException:
+        release(fd)
+        raise
+
+
+def scheduler_tick(cfg, now_dt: datetime | None = None) -> str:
+    """One scheduler check. Returns what happened: off | waiting | done-today | ran | busy | failed."""
+    conn = connect(cfg.db_path)
+    try:
+        settings.apply(cfg, conn)
+        sch = cfg.raw.get("schedule") or {}
+        if not sch.get("enabled", True):
+            return "off"
+        now_dt = now_dt or datetime.now()
+        today, hhmm = now_dt.strftime("%Y-%m-%d"), now_dt.strftime("%H:%M")
+        if hhmm < sch.get("daily_time", "06:00"):
+            return "waiting"
+        from .setup import connected
+        if not connected(cfg):
+            return "not-connected"
+        if get_meta(conn, "scheduler_last_day") == today:
+            return "done-today"
+        set_meta(conn, "scheduler_last_day", today)
+        log.info(kv("scheduler.fire", day=today))
+        try:
+            run(cfg, "daily")
+            return "ran"
+        except JobBusy:
+            # another job (e.g. one started from the web page) is running: today's run has not
+            # happened yet, so the next tick tries again
+            set_meta(conn, "scheduler_last_day", None)
+            log.info(kv("scheduler.busy_retry", day=today))
+            return "busy"
+        except Exception as e:
+            log.error(kv("scheduler.job_failed", error=f"{type(e).__name__}: {e}"[:500]))
+            return "failed"
+    finally:
+        conn.close()
+
+
+def scheduler_loop(cfg, stop: threading.Event) -> None:
+    """Runs `daily` once per day at schedule.daily_time (local time of the container/host)."""
+    log.info(kv("scheduler.start"))
+    while not stop.wait(30):
+        try:
+            scheduler_tick(cfg)
+        except Exception as e:
+            log.error(kv("scheduler.error", error=str(e)[:300]))
