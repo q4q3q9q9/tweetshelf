@@ -116,20 +116,17 @@ def _init_backfill_kept(conn) -> None:
         n = legacy_kept(conn, w)
         conn.execute("UPDATE watch_users SET backfill_kept=?, backfill_check=? WHERE user_id=?",
                      (n, int(_short(w, n)), w["user_id"]))
-    if get_meta(conn, "backfill_kept_fix") != "1":
-        # once: the first version of this migration (review branch only) skipped stashed pages
-        # and flagged runs that had simply reached the end. Accounts with stashed timeline pages
-        # get the full count (never lower than now); every flag is checked again.
-        for w in conn.execute(
-                """SELECT * FROM watch_users w WHERE backfill_check=1 OR EXISTS(SELECT 1 FROM pending_payloads p
-                   WHERE p.source='user' AND p.source_ref=w.user_id)""").fetchall():
-            n = int(w["backfill_kept"] or 0)
-            if conn.execute("SELECT 1 FROM pending_payloads WHERE source='user' AND source_ref=?",
-                            (w["user_id"],)).fetchone():
-                n = max(n, legacy_kept(conn, w))
+    if get_meta(conn, "backfill_kept_fix") != "2":
+        # once: earlier versions of this migration (review branch only) left wrong counts --
+        # stashed pages skipped (stored later or not), deleted posts counted, runs that simply
+        # reached the end flagged. Count every account again from what its backfill holds now
+        # (stored + stashed below the start point, deleted posts excluded, never more than read)
+        # and keep a flag only where the run is still short by that count.
+        for w in conn.execute("SELECT * FROM watch_users").fetchall():
+            n = legacy_kept(conn, w)
             conn.execute("UPDATE watch_users SET backfill_kept=?, backfill_check=? WHERE user_id=?",
                          (n, int(bool(w["backfill_check"]) and _short(w, n)), w["user_id"]))
-        set_meta(conn, "backfill_kept_fix", 1)
+        set_meta(conn, "backfill_kept_fix", 2)
 
 
 def _unescape_stored_text(conn) -> None:

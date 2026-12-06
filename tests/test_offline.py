@@ -1949,6 +1949,7 @@ def older_ids(uid, n):
     start = int(conn.execute("SELECT MIN(CAST(from_id AS INTEGER)) FROM user_coverage WHERE user_id=?", (uid,)).fetchone()[0])
     added = datetime.fromisoformat(w["added_at"].replace("Z", "+00:00"))
     base = min(start, int(watch.snowflake_at(added - timedelta(hours=1))))
+    base -= int(uid) * 10 ** 6            # accounts added in the same millisecond get distinct ids
     return [base - (k + 1) * 1000 for k in range(n)]
 
 
@@ -2076,7 +2077,7 @@ watch.sync_user(tl14, conn, cfg, "73")
 n14 = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id='73'").fetchone()[0]
 check("K14 counts left by the first migration are repaired once: 'last 8' stores 8, wrong flag cleared",
       k14 == 4 and n14 == 8 and conn.execute("SELECT backfill_check FROM watch_users WHERE user_id='72'").fetchone()[0] == 0
-      and get_meta(conn, "backfill_kept_fix") == "1", (k14, n14))
+      and get_meta(conn, "backfill_kept_fix") == "2", (k14, n14))
 
 # ---- K15 a stashed post deleted locally does not count toward "last N" -----------------------
 with tx(conn):
@@ -2096,6 +2097,39 @@ sync.finish_payload(tl15, conn, pid15)
 watch.sync_user(tl15, conn, cfg, "74")
 n15 = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id='74'").fetchone()[0]
 check("K15 deleted post in a stashed page is not counted: 'last 8' still stores 8", k15 == 3 and n15 == 8, (k15, n15))
+
+# ---- K16 the repair also fixes counts left after the stash was already stored, and counts
+#          that included a deleted post (databases opened by 82eaa79 / 64224fb) ---------------
+def stashed_legacy(uid, n_new, deleted=None):
+    with tx(conn):
+        upsert_user(conn, {"id": uid, "username": f"u{uid}", "name": uid})
+    watch.add_watch(conn, uid, "count", 8)
+    w_ = conn.execute("SELECT * FROM watch_users WHERE user_id=?", (uid,)).fetchone()
+    ids_ = older_ids(uid, 14)
+    start_ = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id=?", (uid,)).fetchone()[0])
+    pid_ = stash_(conn, {"data": [tweet(i, uid) for i in ids_[:4]]}, "user", uid, also=lambda c: (
+        watch._add_coverage(c, uid, str(ids_[3]), str(start_), key=watch._wkey(w_)),
+        c.execute("UPDATE watch_users SET backfill_progress=4 WHERE user_id=?", (uid,))))
+    if deleted is not None:
+        conn.execute("INSERT INTO ignored_tweets(tweet_id, ignored_at) VALUES(?, datetime('now'))", (str(ids_[deleted]),))
+    return ids_, pid_
+
+
+ids16a, pid16a = stashed_legacy("75", 4)
+sync.finish_payload(QuoteTimeline(ids16a, [], "75", page=4), conn, pid16a)   # 82eaa79 replayed the page
+conn.execute("UPDATE watch_users SET backfill_kept=0 WHERE user_id='75'")    # ... after counting 0
+ids16b, pid16b = stashed_legacy("76", 4, deleted=1)
+conn.execute("UPDATE watch_users SET backfill_kept=4 WHERE user_id='76'")    # 64224fb counted the deleted one
+set_meta(conn, "backfill_kept_fix", 1)                                         # repair of 7d0c3c1 already ran
+connect(cfg.db_path).close()
+k16 = {u: conn.execute("SELECT backfill_kept FROM watch_users WHERE user_id=?", (u,)).fetchone()[0] for u in ("75", "76")}
+tl16b = QuoteTimeline(ids16b, [], "76", page=4)
+sync.finish_payload(tl16b, conn, pid16b)
+watch.sync_user(QuoteTimeline(ids16a, [], "75", page=4), conn, cfg, "75")
+watch.sync_user(tl16b, conn, cfg, "76")
+n16 = {u: conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id=?", (u,)).fetchone()[0] for u in ("75", "76")}
+check("K16 repair recounts: stash already stored -> 4, deleted post excluded -> 3; both 'last 8' store 8",
+      k16 == {"75": 4, "76": 3} and n16 == {"75": 8, "76": 8} and get_meta(conn, "backfill_kept_fix") == "2", (k16, n16))
 
 # ---- K4 a budget halt in the paid part still downloads media of posts already stored -------
 from xbackup import jobs as jobs_mod  # noqa: E402
