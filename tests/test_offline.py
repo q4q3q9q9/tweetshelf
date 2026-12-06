@@ -1942,6 +1942,16 @@ watch.add_watch(conn, "54", "count", 5, quotes=False)
 ch8 = watch.backfill_change(cfg, conn, "54", "count", 9)
 check("K8 changing 'last N' with quotes off carries the note", "引用" in ch8.get("note", ""), ch8)
 
+def older_ids(uid, n):
+    """Post ids clearly older than the account's added_at (an hour before), so a check against
+    added_at never depends on two clock reads landing in the same millisecond."""
+    w = conn.execute("SELECT added_at FROM watch_users WHERE user_id=?", (uid,)).fetchone()
+    start = int(conn.execute("SELECT MIN(CAST(from_id AS INTEGER)) FROM user_coverage WHERE user_id=?", (uid,)).fetchone()[0])
+    added = datetime.fromisoformat(w["added_at"].replace("Z", "+00:00"))
+    base = min(start, int(watch.snowflake_at(added - timedelta(hours=1))))
+    return [base - (k + 1) * 1000 for k in range(n)]
+
+
 # ---- K9 a "last N" that an older version ended short is flagged, not silently re-run --------
 with tx(conn):
     upsert_user(conn, {"id": "61", "username": "u61", "name": "61"})
@@ -1975,8 +1985,7 @@ check("K9 after confirming, the original is stored without re-reading the quote"
 with tx(conn):
     upsert_user(conn, {"id": "62", "username": "u62", "name": "62"})
 watch.add_watch(conn, "62", "months", 1)
-start10 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='62'").fetchone()[0])
-ids10 = [start10 - (k + 1) * 1000 for k in range(4)]
+ids10 = older_ids("62", 4)
 try:
     watch.sync_user(QuoteTimeline(ids10, [], "62", page=2, fail_after_pages=1), conn, cfg, "62")
 except BudgetHalt:
@@ -1987,7 +1996,7 @@ watch.sync_user(QuoteTimeline(ids10, [], "62", page=2), conn, cfg, "62")
 w10 = conn.execute("SELECT * FROM watch_users WHERE user_id='62'").fetchone()
 check("K10 upgraded months backfill counts the 2 stored before + 2 after", w10["backfill_kept"] == 4, dict(w10))
 watch.set_backfill(conn, "62", "count", 4)
-tl10 = QuoteTimeline(ids10 + [start10 - 9000, start10 - 10000], [], "62", page=2)
+tl10 = QuoteTimeline(ids10 + [ids10[-1] - 9000, ids10[-1] - 10000], [], "62", page=2)
 watch.sync_user(tl10, conn, cfg, "62")
 n10 = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id='62'").fetchone()[0]
 check("K10 switching to 'last 4' then reads nothing more", n10 == 4 and not [c for c in tl10.calls if "since_id" not in c],
@@ -2020,7 +2029,7 @@ with tx(conn):
 watch.add_watch(conn, "71", "count", 8)
 w12 = conn.execute("SELECT * FROM watch_users WHERE user_id='71'").fetchone()
 start12 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='71'").fetchone()[0])
-ids12 = [start12 - (k + 1) * 1000 for k in range(14)]
+ids12 = older_ids("71", 14)
 # older version: page of 4 stashed with its progress + coverage, then interrupted before storing
 pid12 = stash_(conn, {"data": [{**tweet(i, "71")} for i in ids12[:4]]}, "user", "71", also=lambda c: (
     watch._add_coverage(c, "71", str(ids12[3]), str(start12), key=watch._wkey(w12)),
@@ -2037,14 +2046,56 @@ check("K12 stashed-but-unstored page counts toward 'last 8': 8 stored, not 12", 
 with tx(conn):
     upsert_user(conn, {"id": "72", "username": "u72", "name": "72"})
 watch.add_watch(conn, "72", "count", 3, quotes=False)
-start13 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='72'").fetchone()[0])
-pid13 = stash_(conn, {"data": [tweet(start13 - 1000, "72")]}, "user", "72")
+pid13 = stash_(conn, {"data": [tweet(older_ids("72", 1)[0], "72")]}, "user", "72")
 sync.finish_payload(tl12, conn, pid13)
 conn.execute("UPDATE watch_users SET backfill_progress=1, backfill_done=1, backfill_kept=NULL WHERE user_id='72'")
 connect(cfg.db_path).close()
 w13 = conn.execute("SELECT * FROM watch_users WHERE user_id='72'").fetchone()
 check("K13 old 'last 3' that read only 1 (timeline ended) is complete, not flagged",
       w13["backfill_kept"] == 1 and w13["backfill_check"] == 0, dict(w13))
+
+# ---- K14 repair what the first version of the migration wrote (review branch 82eaa79) -------
+with tx(conn):
+    upsert_user(conn, {"id": "73", "username": "u73", "name": "73"})
+watch.add_watch(conn, "73", "count", 8, quotes=False)
+w14 = conn.execute("SELECT * FROM watch_users WHERE user_id='73'").fetchone()
+ids14 = older_ids("73", 14)
+start14 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='73'").fetchone()[0])
+pid14 = stash_(conn, {"data": [tweet(i, "73") for i in ids14[:4]]}, "user", "73", also=lambda c: (
+    watch._add_coverage(c, "73", str(ids14[3]), str(start14), key=watch._wkey(w14)),
+    c.execute("UPDATE watch_users SET backfill_progress=4 WHERE user_id='73'")))
+# 82eaa79 counted 0 (stash skipped); a 'last 1' that had simply ended was flagged as short
+conn.execute("UPDATE watch_users SET backfill_kept=0 WHERE user_id='73'")
+conn.execute("UPDATE watch_users SET backfill_check=1 WHERE user_id='72'")
+set_meta(conn, "backfill_kept_fix", None)
+connect(cfg.db_path).close()
+k14 = conn.execute("SELECT backfill_kept FROM watch_users WHERE user_id='73'").fetchone()[0]
+tl14 = QuoteTimeline(ids14, [], "73", page=4)
+sync.finish_payload(tl14, conn, pid14)
+watch.sync_user(tl14, conn, cfg, "73")
+n14 = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id='73'").fetchone()[0]
+check("K14 counts left by the first migration are repaired once: 'last 8' stores 8, wrong flag cleared",
+      k14 == 4 and n14 == 8 and conn.execute("SELECT backfill_check FROM watch_users WHERE user_id='72'").fetchone()[0] == 0
+      and get_meta(conn, "backfill_kept_fix") == "1", (k14, n14))
+
+# ---- K15 a stashed post deleted locally does not count toward "last N" -----------------------
+with tx(conn):
+    upsert_user(conn, {"id": "74", "username": "u74", "name": "74"})
+watch.add_watch(conn, "74", "count", 8)
+w15 = conn.execute("SELECT * FROM watch_users WHERE user_id='74'").fetchone()
+ids15 = older_ids("74", 14)
+start15 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='74'").fetchone()[0])
+pid15 = stash_(conn, {"data": [tweet(i, "74") for i in ids15[:4]]}, "user", "74", also=lambda c: (
+    watch._add_coverage(c, "74", str(ids15[3]), str(start15), key=watch._wkey(w15)),
+    c.execute("UPDATE watch_users SET backfill_progress=4, backfill_kept=NULL WHERE user_id='74'")))
+conn.execute("INSERT INTO ignored_tweets(tweet_id, ignored_at) VALUES(?, datetime('now'))", (str(ids15[1]),))
+connect(cfg.db_path).close()
+k15 = conn.execute("SELECT backfill_kept FROM watch_users WHERE user_id='74'").fetchone()[0]
+tl15 = QuoteTimeline(ids15, [], "74", page=4)
+sync.finish_payload(tl15, conn, pid15)
+watch.sync_user(tl15, conn, cfg, "74")
+n15 = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id='74'").fetchone()[0]
+check("K15 deleted post in a stashed page is not counted: 'last 8' still stores 8", k15 == 3 and n15 == 8, (k15, n15))
 
 # ---- K4 a budget halt in the paid part still downloads media of posts already stored -------
 from xbackup import jobs as jobs_mod  # noqa: E402

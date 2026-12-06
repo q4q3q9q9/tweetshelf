@@ -255,7 +255,8 @@ def legacy_kept(conn, w) -> int:
     for r in conn.execute("SELECT payload FROM pending_payloads WHERE source='user' AND source_ref=?", (uid,)):
         data = json.loads(r["payload"]).get("data") or []
         ids |= {t["id"] for t in (data if isinstance(data, list) else [data])
-                if t.get("id") and int(t["id"]) < start and t.get("author_id") in (uid, None)}
+                if t.get("id") and int(t["id"]) < start and t.get("author_id") in (uid, None)
+                and not conn.execute("SELECT 1 FROM ignored_tweets WHERE tweet_id=?", (t["id"],)).fetchone()}
     return min(len(ids), read)
 
 

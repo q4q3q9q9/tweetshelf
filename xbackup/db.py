@@ -100,22 +100,36 @@ def _migrate(conn) -> None:
     _unescape_stored_text(conn)
 
 
+def _short(w, kept: int) -> bool:
+    """An older version stopped a "last N" once it had *read* N (skipped quotes included).
+    Reading fewer means X had no more posts: a smaller kept count there is complete."""
+    want = int(w["backfill_value"] or 0)
+    return bool(w["backfill_mode"] == "count" and w["backfill_done"] and not w["keep_quotes"]
+                and kept < want and int(w["backfill_progress"] or 0) >= want)
+
+
 def _init_backfill_kept(conn) -> None:
     """Accounts archived by a version without backfill_kept: count what their backfill kept
     before any run adds to it, and flag a "last N" that an older version ended short."""
-    rows = conn.execute("SELECT * FROM watch_users WHERE backfill_kept IS NULL").fetchall()
-    if not rows:
-        return
     from .watch import legacy_kept
-    for w in rows:
+    for w in conn.execute("SELECT * FROM watch_users WHERE backfill_kept IS NULL").fetchall():
         n = legacy_kept(conn, w)
-        want = int(w["backfill_value"] or 0)
-        # the older version stopped once it had *read* N (skipped quotes included); reading fewer
-        # means X had no more posts, so a smaller kept count there is complete, not short
-        short = (w["backfill_mode"] == "count" and w["backfill_done"] and not w["keep_quotes"]
-                 and n < want and int(w["backfill_progress"] or 0) >= want)
         conn.execute("UPDATE watch_users SET backfill_kept=?, backfill_check=? WHERE user_id=?",
-                     (n, int(bool(short)), w["user_id"]))
+                     (n, int(_short(w, n)), w["user_id"]))
+    if get_meta(conn, "backfill_kept_fix") != "1":
+        # once: the first version of this migration (review branch only) skipped stashed pages
+        # and flagged runs that had simply reached the end. Accounts with stashed timeline pages
+        # get the full count (never lower than now); every flag is checked again.
+        for w in conn.execute(
+                """SELECT * FROM watch_users w WHERE backfill_check=1 OR EXISTS(SELECT 1 FROM pending_payloads p
+                   WHERE p.source='user' AND p.source_ref=w.user_id)""").fetchall():
+            n = int(w["backfill_kept"] or 0)
+            if conn.execute("SELECT 1 FROM pending_payloads WHERE source='user' AND source_ref=?",
+                            (w["user_id"],)).fetchone():
+                n = max(n, legacy_kept(conn, w))
+            conn.execute("UPDATE watch_users SET backfill_kept=?, backfill_check=? WHERE user_id=?",
+                         (n, int(bool(w["backfill_check"]) and _short(w, n)), w["user_id"]))
+        set_meta(conn, "backfill_kept_fix", 1)
 
 
 def _unescape_stored_text(conn) -> None:
