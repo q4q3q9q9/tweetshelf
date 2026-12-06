@@ -242,20 +242,25 @@ def legacy_kept(conn, w) -> int:
     """Versions before backfill_kept counted every post read (filtered quotes too) in
     backfill_progress. What their backfill kept is what is stored below the account's start
     point -- plus pages it paid for and stashed but had not stored yet (their progress was
-    already counted; replaying them later adds nothing) -- never more than was read."""
+    already counted; replaying them later adds nothing) -- never more than was read. Only
+    posts the account's current settings keep count: quotes stored while quotes were kept do
+    not count toward a "last N" that skips quotes."""
     import json
     read = int(w["backfill_progress"] or 0)
     if not read:
         return 0
     uid = w["user_id"]
     start = int(snowflake_at(datetime.fromisoformat(w["added_at"].replace("Z", "+00:00"))))
+    kept = ("" + ("" if w["keep_quotes"] else " AND t.quoted_id IS NULL")
+            + ("" if w["include_retweets"] else " AND t.retweeted_id IS NULL")
+            + ("" if w["include_replies"] else " AND t.reply_to_id IS NULL"))
     ids = {r[0] for r in conn.execute(
         """SELECT t.tweet_id FROM tweets t JOIN tweet_sources s ON s.tweet_id=t.tweet_id AND s.source='user'
-           WHERE t.author_id=? AND CAST(t.tweet_id AS INTEGER) < ?""", (uid, start))}
+           WHERE t.author_id=? AND CAST(t.tweet_id AS INTEGER) < ?""" + kept, (uid, start))}
     for r in conn.execute("SELECT payload FROM pending_payloads WHERE source='user' AND source_ref=?", (uid,)):
         data = json.loads(r["payload"]).get("data") or []
         ids |= {t["id"] for t in (data if isinstance(data, list) else [data])
-                if t.get("id") and int(t["id"]) < start and t.get("author_id") in (uid, None)
+                if t.get("id") and int(t["id"]) < start and t.get("author_id") in (uid, None) and _keep(t, w)
                 and not conn.execute("SELECT 1 FROM ignored_tweets WHERE tweet_id=?", (t["id"],)).fetchone()}
     return min(len(ids), read)
 

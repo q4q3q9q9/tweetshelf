@@ -2131,6 +2131,49 @@ n16 = {u: conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id=?", (u,)).fe
 check("K16 repair recounts: stash already stored -> 4, deleted post excluded -> 3; both 'last 8' store 8",
       k16 == {"75": 4, "76": 3} and n16 == {"75": 8, "76": 8} and get_meta(conn, "backfill_kept_fix") == "2", (k16, n16))
 
+# ---- K17 control: quotes stored earlier (quotes kept) do not count toward a later "last N"
+#          that skips quotes, also when a review-build database is recounted -----------------
+with tx(conn):
+    upsert_user(conn, {"id": "78", "username": "u78", "name": "78"})
+watch.add_watch(conn, "78", "count", 2, quotes=True)
+ids17 = older_ids("78", 9)          # q q (stored while quotes were kept) q q (skipped later) o o o o o
+
+
+class StopAfterFirstOriginal(QuoteTimeline):
+    """Interrupts the run on the request after the page holding the first original."""
+    def get(self, path, params, kind, endpoint=None):
+        if getattr(self, "seen_original", False) and path.endswith("/tweets"):
+            raise BudgetHalt("simulated stop")
+        r = super().get(path, params, kind, endpoint)
+        if any(t["id"] == str(ids17[4]) for t in r.get("data") or []):
+            self.seen_original = True
+        return r
+
+
+watch.sync_user(QuoteTimeline(ids17, ids17[:4], "78", page=1), conn, cfg, "78")       # stores the newest 2 quotes
+watch.add_watch(conn, "78", "count", 4, quotes=False)                                 # then: skip quotes, last 4
+try:
+    watch.sync_user(StopAfterFirstOriginal(ids17, ids17[:4], "78", page=1), conn, cfg, "78")
+except BudgetHalt:
+    pass
+before17 = conn.execute("SELECT backfill_kept FROM watch_users WHERE user_id='78'").fetchone()[0]
+set_meta(conn, "backfill_kept_fix", 1)                       # a review-build database being upgraded
+connect(cfg.db_path).close()
+after17 = conn.execute("SELECT backfill_kept FROM watch_users WHERE user_id='78'").fetchone()[0]
+watch.sync_user(QuoteTimeline(ids17, ids17[:4], "78", page=1), conn, cfg, "78")
+orig17 = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id='78' AND quoted_id IS NULL").fetchone()[0]
+w17 = conn.execute("SELECT * FROM watch_users WHERE user_id='78'").fetchone()
+check("K17 earlier quotes are not counted: kept stays 1 through the upgrade, 4 originals stored",
+      before17 == 1 and after17 == 1 and orig17 == 4 and w17["backfill_done"] == 1, (before17, after17, orig17))
+
+# ---- K18 a database coming from a release is counted once and not recounted ----------------
+fresh18 = TMP / "release.db"
+c18 = connect(fresh18)
+check("K18 a new / release database skips the review-build repair",
+      get_meta(c18, "backfill_kept_fix") == "2"
+      and "backfill_check" in {r[1] for r in c18.execute("PRAGMA table_info(watch_users)")})
+c18.close()
+
 # ---- K4 a budget halt in the paid part still downloads media of posts already stored -------
 from xbackup import jobs as jobs_mod  # noqa: E402
 

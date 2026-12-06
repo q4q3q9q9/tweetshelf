@@ -92,11 +92,13 @@ def _migrate(conn) -> None:
             INSERT INTO tweet_sources SELECT tweet_id, source, source_ref, first_seen_at FROM tweet_sources_old;
             DROP TABLE tweet_sources_old;
             COMMIT;""")
+    # backfill_check exists only in databases a review-branch build (82eaa79..15b5f6e) opened
+    review_build = "backfill_check" in {r[1] for r in conn.execute("PRAGMA table_info(watch_users)")}
     for table, col, typ in _ADDED:
         cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         if col not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
-    _init_backfill_kept(conn)
+    _init_backfill_kept(conn, review_build)
     _unescape_stored_text(conn)
 
 
@@ -108,7 +110,7 @@ def _short(w, kept: int) -> bool:
                 and kept < want and int(w["backfill_progress"] or 0) >= want)
 
 
-def _init_backfill_kept(conn) -> None:
+def _init_backfill_kept(conn, review_build: bool = False) -> None:
     """Accounts archived by a version without backfill_kept: count what their backfill kept
     before any run adds to it, and flag a "last N" that an older version ended short."""
     from .watch import legacy_kept
@@ -117,12 +119,14 @@ def _init_backfill_kept(conn) -> None:
         conn.execute("UPDATE watch_users SET backfill_kept=?, backfill_check=? WHERE user_id=?",
                      (n, int(_short(w, n)), w["user_id"]))
     if get_meta(conn, "backfill_kept_fix") != "2":
-        # once: earlier versions of this migration (review branch only) left wrong counts --
-        # stashed pages skipped (stored later or not), deleted posts counted, runs that simply
-        # reached the end flagged. Count every account again from what its backfill holds now
-        # (stored + stashed below the start point, deleted posts excluded, never more than read)
-        # and keep a flag only where the run is still short by that count.
-        for w in conn.execute("SELECT * FROM watch_users").fetchall():
+        # once, and only for databases a review-branch build opened (never released): earlier
+        # versions of this migration left wrong counts -- stashed pages skipped (stored later or
+        # not), deleted posts counted, runs that simply reached the end flagged. Count those
+        # accounts again from what their backfill holds now (stored + stashed below the start
+        # point that the current settings keep, deleted posts excluded, never more than read)
+        # and keep a flag only where the run is still short by that count. Databases coming
+        # from a release were counted once just above and are not touched again.
+        for w in (conn.execute("SELECT * FROM watch_users").fetchall() if review_build else []):
             n = legacy_kept(conn, w)
             conn.execute("UPDATE watch_users SET backfill_kept=?, backfill_check=? WHERE user_id=?",
                          (n, int(bool(w["backfill_check"]) and _short(w, n)), w["user_id"]))
