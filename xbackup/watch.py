@@ -90,7 +90,7 @@ def resolve_target(cli: XClient, conn, target: str, before_paid=None) -> dict:
     return dict(row)
 
 
-def estimate(cfg, user: dict, mode: str, value: int | None, conn=None) -> dict:
+def estimate(cfg, user: dict, mode: str, value: int | None, conn=None, *, quotes: bool = True) -> dict:
     """Cost of the initial backfill: an upper bound on the number of posts, priced with the
     average media per post seen in this archive (1 until there is history). Authors and quoted
     posts that are not stored yet are looked up on top of this."""
@@ -113,7 +113,15 @@ def estimate(cfg, user: dict, mode: str, value: int | None, conn=None) -> dict:
         n = min(tc, 3200) if tc else 3200     # unknown rate; the bound is the API limit
     else:
         raise ValueError(mode)
-    return {"max_posts": n, "max_usd": round(n * price, 3), "avg_media": round(avg_media, 2)}
+    out = {"max_posts": n, "max_usd": round(n * price, 3), "avg_media": round(avg_media, 2)}
+    if mode == "count" and not quotes:
+        # quotes cannot be excluded on X's side: "last N" reads (and pays for) the quotes it
+        # skips until N others are kept, up to the end of the timeline
+        cap = max(n, min(tc, TIMELINE_LIMIT["all-max"]) if tc else TIMELINE_LIMIT["all-max"])
+        out.update(max_posts=cap, max_usd=round(cap * price, 3), keep_posts=value,
+                   note=(f"没勾选「保留引用转推」：跳过的引用 X 照样计费，会一直往前读到存够 {value} 条为止。"
+                         f"费用取决于 TA 发引用的多少，最坏要读到 {cap} 条"))
+    return out
 
 
 def filters_key(retweets, replies, quotes) -> str:
@@ -187,7 +195,8 @@ def switch_filters(conn, uid: str, old_key: str | None, new_key: str) -> dict:
             if hi > new_top:
                 _add_coverage(conn, uid, str(lo), str(hi), key=new_key)
     if refetch:
-        conn.execute("UPDATE watch_users SET backfill_done=0, backfill_progress=0 WHERE user_id=?", (uid,))
+        conn.execute("""UPDATE watch_users SET backfill_done=0, backfill_progress=0, backfill_kept=0, backfill_check=0
+                        WHERE user_id=?""", (uid,))
     log.info(kv("watch.filters_switched", user_id=uid, old=old_key, new=new_key, history_refetch=refetch))
     return {"switched": True, "history_refetch": refetch}
 
@@ -210,11 +219,11 @@ def add_watch(conn, user_id: str, mode: str, value: int | None, *, retweets=Fals
         prev = conn.execute("SELECT * FROM watch_users WHERE user_id=?", (user_id,)).fetchone()
         conn.execute(
             """INSERT INTO watch_users(user_id,enabled,include_retweets,include_replies,keep_quotes,
-               added_at,backfill_mode,backfill_value,backfill_done) VALUES(?,1,?,?,?,?,?,?,0)
+               added_at,backfill_mode,backfill_value,backfill_done,backfill_kept) VALUES(?,1,?,?,?,?,?,?,0,0)
                ON CONFLICT(user_id) DO UPDATE SET enabled=1, include_retweets=excluded.include_retweets,
                include_replies=excluded.include_replies, keep_quotes=excluded.keep_quotes,
                backfill_mode=excluded.backfill_mode, backfill_value=excluded.backfill_value,
-               backfill_done=0, backfill_progress=0""",
+               backfill_done=0, backfill_progress=0, backfill_kept=0, backfill_check=0""",
             (user_id, int(retweets), int(replies), int(quotes), now(), mode, value),
         )
         # Fix the starting point now: everything posted after this moment is fetched by the first
@@ -229,6 +238,79 @@ def add_watch(conn, user_id: str, mode: str, value: int | None, *, retweets=Fals
                 replies=replies, quotes=quotes))
 
 
+def _batch_origin(conn, w, read: int) -> int | None:
+    """Newest end (exclusive) of the account's current backfill batch, from the request log.
+    The batch made the last requests and read exactly `read` posts since it began (re-adding an
+    account or widening its filters starts a new batch at 0), so walking the backfill requests
+    back from the newest until they add up to `read` reaches its first request, whose until_id
+    is where it began. None when the log does not go back that far."""
+    total = 0
+    for r in conn.execute(
+            """SELECT items_returned, json_extract(params_json, '$.until_id') AS until FROM api_calls
+               WHERE job_key=? AND endpoint LIKE '%:backfill-%' AND http_status=200 ORDER BY id DESC""",
+            (f"user:{w['user_id']}",)):
+        total += int(r["items_returned"] or 0)
+        if total >= read:
+            return int(r["until"]) if r["until"] else None
+    return None
+
+
+def legacy_kept(conn, w) -> int | None:
+    """Versions before backfill_kept counted every post read in backfill_progress, filtered
+    quotes too. Recover how many of them the current backfill batch kept; None if that cannot
+    be told (the caller then asks the user instead of guessing).
+
+    * quotes kept: nothing was dropped locally (retweets / replies are excluded on X's side), so
+      every post read was kept -- except stashed ones deleted since (replay skips them).
+    * quotes skipped: count the posts stored or stashed between the bottom of the coverage and
+      the batch's start (from the request log) that the current settings keep, deleted ones
+      excluded, never more than was read."""
+    import json
+    read = int(w["backfill_progress"] or 0)
+    if not read:
+        return 0
+    uid = w["user_id"]
+    stashed, deleted = [], 0
+    for r in conn.execute("SELECT payload FROM pending_payloads WHERE source='user' AND source_ref=?", (uid,)):
+        data = json.loads(r["payload"]).get("data") or []
+        for t in (data if isinstance(data, list) else [data]):
+            if not t.get("id") or t.get("author_id") not in (uid, None):
+                continue
+            if conn.execute("SELECT 1 FROM ignored_tweets WHERE tweet_id=?", (t["id"],)).fetchone():
+                deleted += 1
+            elif _keep(t, w):
+                stashed.append(t)
+    if w["keep_quotes"]:
+        return max(0, read - deleted)
+    origin = _batch_origin(conn, w, read)
+    if origin is None:
+        return None
+    bottom = conn.execute("SELECT MIN(CAST(from_id AS INTEGER)) FROM user_coverage WHERE user_id=? AND filters=?",
+                          (uid, _wkey(w))).fetchone()[0]
+    bottom = int(bottom) if bottom is not None else 0
+    kept = (" AND t.quoted_id IS NULL"
+            + ("" if w["include_retweets"] else " AND t.retweeted_id IS NULL")
+            + ("" if w["include_replies"] else " AND t.reply_to_id IS NULL"))
+    ids = {r[0] for r in conn.execute(
+        """SELECT t.tweet_id FROM tweets t JOIN tweet_sources s ON s.tweet_id=t.tweet_id AND s.source='user'
+           WHERE t.author_id=? AND CAST(t.tweet_id AS INTEGER) < ? AND CAST(t.tweet_id AS INTEGER) >= ?""" + kept,
+        (uid, origin, bottom))}
+    ids |= {t["id"] for t in stashed if bottom <= int(t["id"]) < origin}
+    return min(len(ids), read)
+
+
+def backfill_kept(conn, w, save: bool = False) -> int:
+    """Posts the backfill has kept so far (connect() fills older rows in; this covers a row
+    written by an older version while this one was running)."""
+    if w["backfill_kept"] is not None:
+        return int(w["backfill_kept"])
+    n = legacy_kept(conn, w) or 0
+    if save:                                   # outside a transaction (sync_user)
+        with tx(conn):
+            conn.execute("UPDATE watch_users SET backfill_kept=? WHERE user_id=?", (n, w["user_id"]))
+    return n
+
+
 def backfill_change(cfg, conn, uid: str, mode: str, value: int | None) -> dict:
     """What switching an archived account to another backfill mode would still read. Coverage
     already stored stays valid: the next run only continues below the oldest post fetched so
@@ -238,6 +320,7 @@ def backfill_change(cfg, conn, uid: str, mode: str, value: int | None) -> dict:
     if not w or not u:
         raise ValueError("not an archived account")
     progress = int(w["backfill_progress"] or 0)
+    kept = backfill_kept(conn, w)
     reached = conn.execute("SELECT MAX(complete_to_start) FROM user_coverage WHERE user_id=? AND filters=?",
                            (uid, _wkey(w))).fetchone()[0] or 0
     base = {"progress": progress, "max_posts": 0, "max_usd": 0.0, "covered": False}
@@ -248,12 +331,13 @@ def backfill_change(cfg, conn, uid: str, mode: str, value: int | None) -> dict:
     if mode in COMPLETE_LEVEL and reaches_account_start(conn, uid):
         return {**base, "covered": True}         # history already goes back to the account's start
     if mode == "count":
-        left = max(0, int(value or 0) - progress)
+        left = max(0, int(value or 0) - kept)
         if not left:
             return {**base, "covered": True}
-        est = estimate(cfg, dict(u), "count", left, conn)
-        return {**base, "max_posts": est["max_posts"], "max_usd": est["max_usd"]}
-    est = estimate(cfg, dict(u), mode, value, conn)
+        est = estimate(cfg, dict(u), "count", left, conn, quotes=bool(w["keep_quotes"]))
+        return {**base, "max_posts": est["max_posts"], "max_usd": est["max_usd"],
+                **({"note": est["note"]} if est.get("note") else {})}
+    est = estimate(cfg, dict(u), mode, value, conn, quotes=bool(w["keep_quotes"]))
     n = max(0, est["max_posts"] - progress) if est["max_posts"] else 0
     per = est["max_usd"] / est["max_posts"] if est["max_posts"] else 0.0
     return {**base, "max_posts": n, "max_usd": round(n * per, 3)}
@@ -280,7 +364,7 @@ def set_backfill(conn, uid: str, mode: str, value: int | None) -> None:
     continues below the oldest stored post (e.g. 'all' -> 'all-max' only reads what is older)."""
     with tx(conn):
         cur = conn.execute(
-            "UPDATE watch_users SET backfill_mode=?, backfill_value=?, backfill_done=? WHERE user_id=?",
+            "UPDATE watch_users SET backfill_mode=?, backfill_value=?, backfill_done=?, backfill_check=0 WHERE user_id=?",
             (mode, value if mode in ("count", "months") else None, 1 if mode == "now" else 0, uid))
         if not cur.rowcount:
             raise ValueError("not an archived account")
@@ -332,7 +416,10 @@ def _page_loop(cli, conn, w, params: dict, upper: str, label: str, *, since: str
     Every page is committed together with the coverage it proves ([page's oldest id, upper]:
     nothing in between can be missing because pages are contiguous) and, for a backfill, the
     progress count. An interrupted run therefore leaves a gap that the next run fills without
-    re-reading (and re-paying for) what was already saved."""
+    re-reading (and re-paying for) what was already saved.
+
+    max_posts ("last N"): N counts posts the account's settings keep, not posts read; pages
+    are read until N are kept or X has no more."""
     uid = w["user_id"]
     token, returned, kept, dropped, pages = None, 0, 0, 0, 0
     reached_end = False
@@ -343,7 +430,7 @@ def _page_loop(cli, conn, w, params: dict, upper: str, label: str, *, since: str
         p["until_id"] = upper
         if token:
             p["next_token" if search else "pagination_token"] = token
-        p["max_results"] = max(5, min(100, max_posts - returned)) if max_posts else 100
+        p["max_results"] = max(5, min(100, max_posts - kept)) if max_posts else 100
         if search:
             p["query"] = search
             if pages:
@@ -355,18 +442,26 @@ def _page_loop(cli, conn, w, params: dict, upper: str, label: str, *, since: str
         data = j.get("data") or []
         meta = j.get("meta") or {}
         token = meta.get("next_token")
-        if max_posts and len(data) > max_posts - returned:
-            # the page minimum (5) can exceed what is left of "last N": store exactly N and
-            # treat the rest as not covered (it is older than what we keep)
-            data = data[:max_posts - returned]
-            meta = {**meta, "oldest_id": data[-1]["id"] if data else meta.get("oldest_id")}
-            token = token or "truncated"
-            j = {**j, "data": data}
+        if max_posts:
+            # stop at the post that completes "last N" (counting kept posts only); what follows
+            # it on the page is older and treated as not covered, so a later, larger N reads it
+            left, cut = max_posts - kept, None
+            for i, t in enumerate(data):
+                if _keep(t, w):
+                    left -= 1
+                    if left <= 0:
+                        cut = i + 1
+                        break
+            if cut is not None and cut < len(data):
+                data = data[:cut]
+                meta = {**meta, "oldest_id": data[-1]["id"]}
+                token = token or "truncated"
+                j = {**j, "data": data}
         keep = {**j, "data": [t for t in data if _keep(t, w)]}
         end = not token
         key = _wkey(w)
 
-        def progress(c, data=data, meta=meta, end=end):
+        def progress(c, data=data, meta=meta, end=end, keep=keep):
             # the coverage this page proves (and the backfill count) is committed together with
             # the stored page, before any follow-up lookup can fail
             if data:
@@ -378,8 +473,10 @@ def _page_loop(cli, conn, w, params: dict, upper: str, label: str, *, since: str
             elif end and backfill and "start_time" not in params and not max_posts:
                 _add_coverage(c, uid, upper, upper, complete=level, key=key)
             if backfill:
-                c.execute("UPDATE watch_users SET backfill_progress=COALESCE(backfill_progress,0)+? WHERE user_id=?",
-                          (len(data), uid))
+                # progress = posts read (billed); kept = posts the settings keep ("last N")
+                c.execute("""UPDATE watch_users SET backfill_progress=COALESCE(backfill_progress,0)+?,
+                             backfill_kept=COALESCE(backfill_kept,0)+? WHERE user_id=?""",
+                          (len(data), len(keep["data"]), uid))
         pid = stash(conn, keep, "user", uid, also=progress)
         from .sync import finish_payload
         finish_payload(cli, conn, pid)
@@ -389,7 +486,7 @@ def _page_loop(cli, conn, w, params: dict, upper: str, label: str, *, since: str
         if end:
             reached_end = True
             break
-        if max_posts and returned >= max_posts:
+        if max_posts and kept >= max_posts:
             break
     return {"pages": pages, "returned": returned, "kept": kept, "dropped_local": dropped, "reached_end": reached_end}
 
@@ -478,7 +575,10 @@ def sync_user(cli: XClient, conn, cfg, uid: str) -> dict:
 
     # 3) one-off backfill below the oldest covered post (resumable: progress is stored per page)
     mode = w["backfill_mode"]
-    if mode and mode != "now" and not w["backfill_done"]:
+    if mode and mode != "now" and not w["backfill_done"] and w["backfill_check"]:
+        # upgraded: how much this backfill had kept could not be told; waits for the user
+        report["backfill"] = {"paused": "needs confirmation"}
+    elif mode and mode != "now" and not w["backfill_done"]:
         p = dict(base)
         bex = _exclude(w, mode)
         p.pop("exclude", None)
@@ -486,7 +586,7 @@ def sync_user(cli: XClient, conn, cfg, uid: str) -> dict:
             p["exclude"] = bex
         max_posts = None
         if mode == "count":
-            max_posts = max(0, int(w["backfill_value"] or 0) - int(w["backfill_progress"] or 0))
+            max_posts = max(0, int(w["backfill_value"] or 0) - backfill_kept(conn, w, save=True))
         elif mode == "months":
             start = datetime.fromisoformat(w["added_at"].replace("Z", "+00:00")) - timedelta(days=30 * int(w["backfill_value"] or 1))
             p["start_time"] = start.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -507,7 +607,7 @@ def sync_user(cli: XClient, conn, cfg, uid: str) -> dict:
                 r = _page_loop(cli, conn, w, p, str(bottom), f"backfill-{mode}", max_posts=max_posts,
                                backfill=True, level=COMPLETE_LEVEL.get(mode, 0))
             report["backfill"] = r
-            done = r["reached_end"] or (max_posts is not None and r["returned"] >= max_posts)
+            done = r["reached_end"] or (max_posts is not None and r["kept"] >= max_posts)
         else:
             done = True
         if done:

@@ -9,12 +9,22 @@ import json
 
 from .ingest import ingest_payload, resolve, stash, unstash
 from .log import kv, log
-from .xapi import TWEET_PARAMS, XApiError, XClient
+from .xapi import TWEET_PARAMS, CursorRejected, XClient, paged_get
 
 # Bookmark order numbers. Each run numbers its items downward from (top + SEQ_SPAN), newest
 # first, so a run can write page by page without knowing how many new items will follow,
 # and every later run still sorts above every earlier one. X shows at most 800 bookmarks.
 SEQ_SPAN = 100_000
+SEQ_ROOM = 1_000      # how far stored items move down when a new one belongs between two of them
+
+
+def free_seq(conn, table: str, seq: int, kind: str | None = None) -> None:
+    """A new item goes right below a stored one, but the next stored item may already hold that
+    number (consecutive numbers). Then that item and everything below it move down SEQ_ROOM,
+    keeping their order and leaving room for the new ones."""
+    where, args = ("kind=? AND ", (kind,)) if kind else ("", ())
+    if conn.execute(f"SELECT 1 FROM {table} WHERE {where}seq=?", (*args, seq)).fetchone():
+        conn.execute(f"UPDATE {table} SET seq=seq-? WHERE {where}seq<=?", (SEQ_ROOM, *args, seq))
 UNAVAILABLE_RETRY_DAYS = 7
 
 
@@ -116,8 +126,22 @@ def _backfill_done(conn) -> bool:
         if has_seq and not (st and st["cursor"]):
             set_meta(conn, "bookmarks_backfill_done", 1)
             return True
+        # remember it: clearing an expired cursor later must not make the import look finished
+        set_meta(conn, "bookmarks_backfill_done", 0)
         return False
     return v == "1"
+
+
+def _backfill_cursor(conn, raw: str | None) -> dict | None:
+    """Saved first-import position. Older databases stored the bare cursor: those passes
+    numbered every new bookmark below the stored ones."""
+    if not raw:
+        return None
+    if raw.startswith("{"):
+        s = json.loads(raw)
+        return {"token": s["token"], "next_seq": s["next_seq"]}
+    low = conn.execute("SELECT MIN(seq) FROM bookmarks WHERE origin='backfill'").fetchone()[0]
+    return {"token": raw, "next_seq": (low - 1) if low is not None else SEQ_SPAN}
 
 
 def sync_bookmarks(cli: XClient, conn, cfg) -> dict:
@@ -139,12 +163,16 @@ def sync_bookmarks(cli: XClient, conn, cfg) -> dict:
     newest = None
 
     def run_pass(token, next_seq, streak, size, label):
+        # First import: a bookmark not stored yet is numbered just below the stored one right
+        # above it in X's list (or above everything at the top), so a pass that starts again at
+        # the newest page -- even after an earlier re-read stopped part-way -- keeps X's order.
         nonlocal newest
         while True:
             params = {**TWEET_PARAMS, "max_results": size}
             if token:
                 params["pagination_token"] = token
-            j = cli.get(f"/2/users/{uid}/bookmarks", params, kind="owned", endpoint=f"bookmarks:{label}")
+            j = paged_get(cli, f"/2/users/{uid}/bookmarks", params, token, kind="owned",
+                          endpoint=f"bookmarks:{label}")
             totals["pages"] += 1
             nxt = (j.get("meta") or {}).get("next_token")
             plan, stop = [], False
@@ -159,6 +187,8 @@ def sync_bookmarks(cli: XClient, conn, cfg) -> dict:
                     next_seq = min(next_seq, known["seq"] - 1)
                     continue
                 if known is not None and known["seq"] is not None:
+                    if backfill:
+                        next_seq = known["seq"] - 1
                     streak += 1
                     if not backfill and streak >= stop_after:
                         stop = True
@@ -166,6 +196,7 @@ def sync_bookmarks(cli: XClient, conn, cfg) -> dict:
                 else:
                     streak = 0
                     newest = newest or t["id"]
+                    free_seq(conn, "bookmarks", next_seq)
                     plan.append([t["id"], next_seq, not backfill])
                     next_seq -= 1
             done = stop or not nxt
@@ -173,7 +204,7 @@ def sync_bookmarks(cli: XClient, conn, cfg) -> dict:
 
             def progress(c):
                 if backfill:
-                    _state(c, job, "running", cursor=None if done else nxt)
+                    _state(c, job, "running", cursor=saved_state)
                     if done:     # every page of the first import has been received (and stored)
                         set_meta(c, "bookmarks_backfill_done", 1)
                 else:
@@ -190,11 +221,23 @@ def sync_bookmarks(cli: XClient, conn, cfg) -> dict:
     try:
         if backfill:
             st = conn.execute("SELECT cursor FROM sync_state WHERE job_key=?", (job,)).fetchone()
-            token = st["cursor"] if st else None
-            low = conn.execute("SELECT MIN(seq) FROM bookmarks WHERE origin='backfill'").fetchone()[0]
+            saved = _backfill_cursor(conn, st["cursor"] if st else None)
+            resumed = bool(saved)
             first = bcfg["backfill_page_size"]
-            run_pass(token, (low - 1) if low is not None else SEQ_SPAN, 0, first, "import")
-            resumed = bool(token)
+            if saved:
+                try:
+                    run_pass(saved["token"], saved["next_seq"], 0, first, "import")
+                except CursorRejected:
+                    # the saved cursor expired: read again from the newest page, once. Pages
+                    # already received are billed again; stored bookmarks keep their order.
+                    log.warning(kv("bookmarks.cursor_rejected", reread_from_first_page=True))
+                    with tx(conn):
+                        _state(conn, job, "running", cursor=None)
+                    totals["reread"] = True
+                    saved = None
+            if not saved:
+                top = conn.execute("SELECT COALESCE(MAX(seq),0) FROM bookmarks").fetchone()[0]
+                run_pass(None, top + SEQ_SPAN, 0, first, "reread" if totals.get("reread") else "import")
         else:
             first = bcfg["first_page_size"] or auto_page_size(conn, stop_after)
             saved = get_meta(conn, "bookmarks_inc_resume")
@@ -203,11 +246,10 @@ def sync_bookmarks(cli: XClient, conn, cfg) -> dict:
                 s = json.loads(saved)
                 try:
                     run_pass(s["token"], s["next_seq"], s["streak"], 100, "resume")
-                except XApiError as e:
-                    if e.status != 400:
-                        raise
-                    log.warning(kv("bookmarks.resume_token_rejected", status=e.status))
+                except CursorRejected:
+                    log.warning(kv("bookmarks.resume_token_rejected"))
                     set_meta(conn, "bookmarks_inc_resume", None)
+                    totals["reread"] = True
             top = conn.execute("SELECT COALESCE(MAX(seq),0) FROM bookmarks").fetchone()[0]
             run_pass(None, top + SEQ_SPAN, 0, first, "new")
         with tx(conn):

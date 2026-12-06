@@ -254,6 +254,22 @@ def resolve(cli, conn, j: dict, depth: int = 1) -> None:
     missing = [i for i in dict.fromkeys(refs) if not conn.execute(
         "SELECT 1 FROM tweets WHERE tweet_id=? UNION SELECT 1 FROM ignored_tweets WHERE tweet_id=?",
         (i, i)).fetchone()]
+    # a lookup paid for in an interrupted run (stashed, not stored yet): finish that one
+    # instead of asking X again
+    for r in (conn.execute("SELECT id, payload FROM pending_payloads WHERE source='referenced' ORDER BY id").fetchall()
+              if missing else []):
+        sub = json.loads(r["payload"])
+        sd = sub.get("data") or []
+        got = {t.get("id") for t in (sd if isinstance(sd, list) else [sd])}
+        got |= {e.get("resource_id") or e.get("value") for e in sub.get("errors") or []}
+        if not got & set(missing):
+            continue
+        resolve(cli, conn, sub, depth - 1)
+        with tx(conn):
+            if conn.execute("SELECT 1 FROM pending_payloads WHERE id=?", (r["id"],)).fetchone():
+                ingest_payload(conn, sub, "referenced")
+                unstash(conn, r["id"])
+        missing = [i for i in missing if i not in got]
     k = 0
     while k < len(missing):
         chunk = missing[k:k + (cli.batch_size("post") if hasattr(cli, "batch_size") else 100)]

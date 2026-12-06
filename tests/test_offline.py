@@ -11,8 +11,15 @@ from pathlib import Path
 
 TMP = Path(tempfile.mkdtemp())
 os.environ["XB_DATA_DIR"] = str(TMP / "data")
-os.environ["XB_CONFIG"] = str(Path(__file__).resolve().parent.parent / "config.example.yaml")
-os.environ.pop("XB_PASSWORD", None)
+# The example config, but with a KEYS file in the temp dir holding only a fake Client ID: the
+# tests never read the real KEYS or X_* variables, and need no credentials to run.
+_example = (Path(__file__).resolve().parent.parent / "config.example.yaml").read_text(encoding="utf-8")
+assert "keys_file: ./KEYS" in _example
+(TMP / "config.yaml").write_text(_example.replace("keys_file: ./KEYS", f"keys_file: {TMP / 'KEYS'}"), encoding="utf-8")
+(TMP / "KEYS").write_text("CLIENT_ID=VGVzdENsaWVudElkMDAwMDE6MTpjaQ\n", encoding="utf-8")   # base64 'TestClientId00001:1:ci'
+os.environ["XB_CONFIG"] = str(TMP / "config.yaml")
+for _v in ("XB_PASSWORD", "X_CLIENT_ID", "X_CLIENT_SECRET", "X_BEARER_TOKEN"):
+    os.environ.pop(_v, None)
 
 import httpx  # noqa: E402
 
@@ -89,7 +96,7 @@ except BudgetHalt:
 n_after_fail = conn.execute("SELECT COUNT(*) FROM bookmarks").fetchone()[0]
 cursor = conn.execute("SELECT cursor FROM sync_state WHERE job_key='bookmarks'").fetchone()["cursor"]
 check("#6 pages before the failure are saved as bookmarks", n_after_fail == 200, n_after_fail)
-check("#6 resume cursor stored", cursor == "p2", cursor)
+check("#6 resume cursor stored", json.loads(cursor)["token"] == "p2", cursor)
 cli2 = FakeCli(pages)
 r = sync.sync_bookmarks(cli2, conn, cfg)
 first_req = cli2.calls[0][1].get("pagination_token")
@@ -674,7 +681,7 @@ try:
 except BudgetHalt:
     pass
 cur = conn.execute("SELECT cursor FROM sync_state WHERE job_key='bookmarks'").fetchone()["cursor"]
-check("Q3 the page's progress is saved with the stashed page", cur == "p1", cur)
+check("Q3 the page's progress is saved with the stashed page", cur and json.loads(cur)["token"] == "p1", cur)
 ImportCli.ok = True
 c3 = ImportCli(pages_q3)
 replay_pending(c3, conn)
@@ -1660,6 +1667,673 @@ check("D1 groups stay together (browse, sections, manage)",
 check("D2 every device gets the same layout", lan.get("/api/status").json()["sidebar"] == sb)
 lan.put("/api/sidebar", json={})
 check("D2 reset restores the default", lan.get("/api/status").json()["sidebar"][0] == {"id": "all", "hidden": False, "icon": None})
+
+# ==== Codex review round 8: cursors, stashed lookups, media after a halt, "last N" ============
+from xbackup.xapi import XApiError  # noqa: E402
+from xbackup import owned as owned_mod, setup as setup_mod  # noqa: E402
+from xbackup.ingest import stash as stash_  # noqa: E402
+
+STALE = ('{"errors":[{"parameters":{"pagination_token":["t100"]},"message":"The `pagination_token` '
+         'query parameter value [t100] is not valid"}],"title":"Invalid Request","status":400}')
+
+
+def fresh_db(name):
+    c = connect(TMP / f"{name}.db")
+    with tx(c):
+        upsert_user(c, {"id": "1", "username": "a", "name": "A"})
+    return c
+
+
+class ListCli(FakeCli):
+    """Bookmarks / likes / own posts over one newest-first id list; cursors are 't<offset>'.
+    Each run's fake hands out cursors with its own letter (pfx); a cursor from an earlier run
+    is refused like an expired one (HTTP 400 naming pagination_token)."""
+    def __init__(self, ids, prefix="bookmarks", size=100, fail_tok=None, pfx="t", first_fail=None,
+                 reject_body=STALE):
+        super().__init__([])
+        self.ids, self.prefix, self.size, self.pfx = ids, prefix, size, pfx
+        self.fail_tok, self.first_fail, self.reject_body = fail_tok, first_fail, reject_body
+
+    def get(self, path, params, kind, endpoint=None):
+        if endpoint.split(":")[0] != self.prefix:
+            return super().get(path, params, kind, endpoint)
+        self.calls.append((endpoint, dict(params)))
+        tok = params.get("pagination_token")
+        if tok and not tok.startswith(self.pfx):
+            raise XApiError(400, self.reject_body)
+        if tok and tok == self.fail_tok:
+            raise BudgetHalt("simulated stop")
+        if not tok and self.first_fail:
+            raise self.first_fail
+        off = int(tok[1:]) if tok else 0
+        meta = {"next_token": f"{self.pfx}{off + self.size}"} if off + self.size < len(self.ids) else {}
+        return {"data": [tweet(i) for i in self.ids[off:off + self.size]], "meta": meta}
+
+
+def order(c, sql):
+    return [r[0] for r in c.execute(sql)]
+
+
+old_ids = list(range(30249, 29999, -1))           # 250 bookmarks, newest first
+added_ids = list(range(30304, 30299, -1))         # 5 bookmarked after the interrupted import
+BM_ORDER = "SELECT tweet_id FROM bookmarks ORDER BY seq DESC"
+
+# ---- K1 first bookmark import: an expired cursor -> read again from the newest page ---------
+c1 = fresh_db("c1")
+try:
+    sync.sync_bookmarks(ListCli(old_ids, fail_tok="t100"), c1, cfg)
+except BudgetHalt:
+    pass
+cur1 = json.loads(c1.execute("SELECT cursor FROM sync_state WHERE job_key='bookmarks'").fetchone()["cursor"])
+check("K1 interrupted import keeps 100 bookmarks and the cursor", cur1["token"] == "t100" and
+      len(order(c1, BM_ORDER)) == 100)
+lc1 = ListCli(added_ids + old_ids, pfx="s")
+r_c1 = sync.sync_bookmarks(lc1, c1, cfg)
+want = [str(i) for i in added_ids + old_ids]
+check("K1 one run recovers: complete, no duplicates, newest-first order (new ones on top)",
+      order(c1, BM_ORDER) == want and get_meta(c1, "bookmarks_backfill_done") == "1", r_c1)
+check("K1 the re-read is visible in the result and the request log",
+      r_c1.get("reread") and any(e == "bookmarks:reread" for e, _ in lc1.calls)
+      and c1.execute("SELECT cursor FROM sync_state WHERE job_key='bookmarks'").fetchone()["cursor"] is None)
+check("K1 the expired cursor was sent once", sum(p.get("pagination_token") == "t100" for _, p in lc1.calls) == 1)
+
+# first page fails too: a clear error, the dead cursor is gone, the next run starts over
+c1b = fresh_db("c1b")
+try:
+    sync.sync_bookmarks(ListCli(old_ids, fail_tok="t100"), c1b, cfg)
+except BudgetHalt:
+    pass
+try:
+    sync.sync_bookmarks(ListCli(old_ids, pfx="s", first_fail=XApiError(503, "down")), c1b, cfg)
+    check("K1 first page failing too ends the run with an error", False)
+except XApiError as e:
+    check("K1 first page failing too ends the run with an error", e.status == 503)
+check("K1 ... and the expired cursor is not kept for the next run",
+      c1b.execute("SELECT cursor FROM sync_state WHERE job_key='bookmarks'").fetchone()["cursor"] is None
+      and get_meta(c1b, "bookmarks_backfill_done") != "1")
+lc1b = ListCli(old_ids, pfx="s")
+sync.sync_bookmarks(lc1b, c1b, cfg)
+check("K1 ... which then completes without sending it again",
+      order(c1b, BM_ORDER) == [str(i) for i in old_ids] and not any(p.get("pagination_token") == "t100" for _, p in lc1b.calls),
+      (len(order(c1b, BM_ORDER)), order(c1b, BM_ORDER)[:3], [p.get("pagination_token") for _, p in lc1b.calls]))
+
+# any other 400 on the resumed page is a real error (cursor kept, nothing re-read)
+c1c = fresh_db("c1c")
+try:
+    sync.sync_bookmarks(ListCli(old_ids, fail_tok="t100"), c1c, cfg)
+except BudgetHalt:
+    pass
+lc1c = ListCli(old_ids, pfx="s", reject_body='{"title":"Invalid Request","detail":"tweet.fields is invalid"}')
+try:
+    sync.sync_bookmarks(lc1c, c1c, cfg)
+    check("K1 another 400 is reported, not treated as an expired cursor", False)
+except XApiError as e:
+    keep = json.loads(c1c.execute("SELECT cursor FROM sync_state WHERE job_key='bookmarks'").fetchone()["cursor"])
+    check("K1 another 400 is reported, not treated as an expired cursor",
+          e.status == 400 and keep["token"] == "t100" and len(lc1c.calls) == 1)
+
+# ---- K2 likes / my posts: an expired cursor while resuming the first read ------------------
+orig_missing = setup_mod.missing_scopes
+setup_mod.missing_scopes = lambda cfg_: set()
+for kind_, job_ in (("like", "likes"), ("mine", "mine")):
+    OW_ORDER = f"SELECT tweet_id FROM owned_items WHERE kind='{kind_}' ORDER BY seq DESC"
+    c2 = fresh_db(f"c2{kind_}")
+    try:
+        owned_mod.sync_owned(ListCli(old_ids, prefix=job_, fail_tok="t100"), c2, cfg, kind_)
+    except BudgetHalt:
+        pass
+    lc2 = ListCli(added_ids + old_ids, prefix=job_, pfx="s")
+    r_c2 = owned_mod.sync_owned(lc2, c2, cfg, kind_)
+    check(f"K2 {job_}: one run recovers from an expired cursor (order, no duplicates, done)",
+          order(c2, OW_ORDER) == want and get_meta(c2, f"{job_}_backfill_done") == "1"
+          and r_c2["pages"] > 0 and r_c2.get("reread"), r_c2)
+    c2b = fresh_db(f"c2b{kind_}")
+    try:
+        owned_mod.sync_owned(ListCli(old_ids, prefix=job_, fail_tok="t100"), c2b, cfg, kind_)
+    except BudgetHalt:
+        pass
+    try:
+        owned_mod.sync_owned(ListCli(old_ids, prefix=job_, pfx="s", first_fail=XApiError(503, "down")),
+                             c2b, cfg, kind_)
+        check(f"K2 {job_}: first page failing too is an error, not a success", False)
+    except XApiError:
+        check(f"K2 {job_}: first page failing too is an error, not a success",
+              get_meta(c2b, f"{job_}_backfill_done") != "1" and get_meta(c2b, f"{job_}_resume") is None)
+setup_mod.missing_scopes = orig_missing
+
+# ---- K3 a quoted post paid for before an interruption is not looked up again ---------------
+c3 = fresh_db("c3")
+
+
+class RefCli(FakeCli):
+    def __init__(self):
+        super().__init__([])
+        self.ref_calls, self.user_fail = 0, True
+
+    def get(self, path, params, kind, endpoint=None):
+        if endpoint == "tweets/lookup_referenced":
+            self.ref_calls += 1
+            return {"data": [tweet(5002, "77")]}
+        if endpoint == "users/lookup":
+            if "77" in params["ids"].split(","):
+                if self.user_fail:
+                    self.user_fail = False
+                    raise BudgetHalt("simulated stop")
+                return {"data": [{"id": "77", "username": "q77", "name": "Q"}]}
+            return {"data": []}
+        return super().get(path, params, kind, endpoint)
+
+
+rc3 = RefCli()
+pid3 = stash_(c3, {"data": [{**tweet(5001), "referenced_tweets": [{"type": "quoted", "id": "5002"}]}]}, "manual")
+try:
+    sync.finish_payload(rc3, c3, pid3)
+except BudgetHalt:
+    pass
+sync.replay_pending(rc3, c3)
+check("K3 resume reuses the stashed quoted post: one lookup, both stored, nothing left stashed",
+      rc3.ref_calls == 1 and c3.execute("SELECT COUNT(*) FROM tweets WHERE tweet_id IN ('5001','5002')").fetchone()[0] == 2
+      and c3.execute("SELECT COUNT(*) FROM pending_payloads").fetchone()[0] == 0, rc3.ref_calls)
+
+# ---- K5 "last N" counts posts the settings keep --------------------------------------------
+
+
+class QuoteTimeline(TimelineCli):
+    def __init__(self, ids, quotes, uid, **kw):
+        super().__init__(ids, **kw)
+        self.quotes, self.uid = {int(q) for q in quotes}, uid
+
+    def get(self, path, params, kind, endpoint=None):
+        r = super().get(path, params, kind, endpoint)
+        for t in r.get("data") or []:
+            t["author_id"] = self.uid
+            if int(t["id"]) in self.quotes:
+                t["referenced_tweets"] = [{"type": "quoted", "id": "1"}]
+        if endpoint and path.endswith("/tweets"):        # the request log, as XClient writes it
+            log_request(self.uid, endpoint, params.get("until_id"), len(r.get("data") or []))
+        return r
+
+
+def log_request(uid, endpoint, until, items):
+    conn.execute("""INSERT INTO api_calls(called_at, job_key, endpoint, http_status, items_returned, params_json)
+                    VALUES(datetime('now'), ?, ?, 200, ?, ?)""",
+                 (f"user:{uid}", endpoint, items, json.dumps({"until_id": str(until)} if until else {})))
+
+
+def last_n_case(uid, n, kinds, runs):
+    """kinds: 'q'/'o' per post, newest first. runs: list of fail_after_pages (None = no failure)."""
+    with tx(conn):
+        upsert_user(conn, {"id": uid, "username": f"u{uid}", "name": uid})
+    watch.add_watch(conn, uid, "count", n, quotes=False)
+    start = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id=?", (uid,)).fetchone()[0])
+    ids = [start - (k + 1) * 1000 for k in range(len(kinds))]
+    quotes = [i for i, k in zip(ids, kinds) if k == "q"]
+    for fail in runs:
+        try:
+            watch.sync_user(QuoteTimeline(ids, quotes, uid, page=2, fail_after_pages=fail), conn, cfg, uid)
+        except BudgetHalt:
+            pass
+    stored = {int(r[0]) for r in conn.execute("SELECT tweet_id FROM tweets WHERE author_id=?", (uid,))}
+    w = conn.execute("SELECT * FROM watch_users WHERE user_id=?", (uid,)).fetchone()
+    low = min(int(r[0]) for r in conn.execute("SELECT from_id FROM user_coverage WHERE user_id=?", (uid,)))
+    return ids, stored, w, low
+
+
+ids5, st5, w5, _ = last_n_case("51", 1, "qo", [None])
+check("K5 quotes off + last 1: the original under a quote is stored",
+      st5 == {ids5[1]} and w5["backfill_done"] == 1 and w5["backfill_kept"] == 1 and w5["backfill_progress"] == 2, (st5, ids5))
+ids5, st5, w5, _ = last_n_case("52", 1, "qqoo", [None])
+check("K5 a page that is all filtered keeps paging", st5 == {ids5[2]} and w5["backfill_done"] == 1, st5)
+# interrupted after two backfill pages (q o | q q), then resumed
+ids5, st5, w5, low5 = last_n_case("53", 2, "qoqqoo", [2, None])
+check("K5 interrupted 'last 2' resumes below what it read and stops at the 2nd kept post",
+      st5 == {ids5[1], ids5[4]} and w5["backfill_done"] == 1 and w5["backfill_kept"] == 2, (st5, ids5))
+check("K5 coverage ends at the last post checked (older ones stay unread for a larger N)",
+      low5 == ids5[4], (low5, ids5))
+
+# ---- K6 two expired cursors in a row keep X's order (bookmarks, likes, my posts) -----------
+many_new = list(range(30549, 30399, -1))           # 150 new items: more than one page
+want6 = [str(i) for i in many_new + old_ids]
+setup_mod.missing_scopes = lambda cfg_: set()
+for prefix_, kind_ in (("bookmarks", None), ("likes", "like"), ("mine", "mine")):
+    c6 = fresh_db(f"c6{prefix_}")
+
+    def run6(cli_, c_=c6, kind_=kind_):
+        try:
+            return (sync.sync_bookmarks(cli_, c_, cfg) if kind_ is None
+                    else owned_mod.sync_owned(cli_, c_, cfg, kind_))
+        except BudgetHalt:
+            return None
+    run6(ListCli(old_ids, prefix=prefix_, fail_tok="t100"))                      # first read stops
+    run6(ListCli(many_new + old_ids, prefix=prefix_, pfx="s", fail_tok="s100"))  # re-read stops too
+    r6 = run6(ListCli(many_new + old_ids, prefix=prefix_, pfx="u"))               # cursor expired again
+    sql6 = (BM_ORDER if kind_ is None else
+            f"SELECT tweet_id FROM owned_items WHERE kind='{kind_}' ORDER BY seq DESC")
+    got6 = order(c6, sql6)
+    done6 = get_meta(c6, "bookmarks_backfill_done" if kind_ is None else f"{prefix_}_backfill_done")
+    check(f"K6 {prefix_}: two expired cursors in a row: complete, X's order, no duplicates",
+          got6 == want6 and done6 == "1" and r6 and r6.get("reread"),
+          (len(got6), next((k for k, (a, b) in enumerate(zip(got6, want6)) if a != b), None)))
+setup_mod.missing_scopes = orig_missing
+
+# ---- K7 "last N" from an older version (progress counted filtered quotes too) --------------
+with tx(conn):
+    upsert_user(conn, {"id": "54", "username": "u54", "name": "54"})
+watch.add_watch(conn, "54", "count", 3, quotes=False)
+start7 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='54'").fetchone()[0])
+ids7 = [start7 - (k + 1) * 1000 for k in range(6)]               # q q o o o o, newest first
+try:
+    watch.sync_user(QuoteTimeline(ids7, ids7[:2], "54", page=2, fail_after_pages=1), conn, cfg, "54")
+except BudgetHalt:
+    pass
+# what the older version left after reading the page of 2 quotes: progress 2, no kept counter
+check("K7 setup: one page of quotes read, nothing kept",
+      conn.execute("SELECT backfill_progress, backfill_kept FROM watch_users WHERE user_id='54'").fetchone()[:] == (2, 0))
+conn.execute("UPDATE watch_users SET backfill_kept=NULL WHERE user_id='54'")
+tl7 = QuoteTimeline(ids7, ids7[:2], "54", page=2)
+watch.sync_user(tl7, conn, cfg, "54")
+st7 = {int(r[0]) for r in conn.execute("SELECT tweet_id FROM tweets WHERE author_id='54'")}
+w7 = conn.execute("SELECT * FROM watch_users WHERE user_id='54'").fetchone()
+check("K7 upgraded 'last 3' still stores 3 kept posts, without re-reading the quotes",
+      st7 == set(ids7[2:5]) and w7["backfill_done"] == 1 and w7["backfill_kept"] == 3 and w7["backfill_progress"] == 5
+      and all(int(c.get("until_id", 0)) <= ids7[1] for c in tl7.calls if "since_id" not in c), (st7, dict(w7)))
+
+# ---- K8 the "last N" estimate says skipped quotes are billed too ---------------------------
+e_on = watch.estimate(cfg, {"tweet_count": 5000}, "count", 1)
+e_off = watch.estimate(cfg, {"tweet_count": 5000}, "count", 1, quotes=False)
+check("K8 quotes off: estimate is bounded by the timeline (3200) and explains why",
+      e_on["max_posts"] == 5 and "note" not in e_on and e_off["max_posts"] == 3200
+      and "引用" in e_off["note"] and e_off["max_usd"] > e_on["max_usd"], e_off)
+r8 = lan.post("/api/watch/estimate", json={"user_id": "54", "mode": "count", "value": 2, "quotes": False}).json()
+check("K8 the web estimate passes the quotes setting", "note" in r8 and r8["keep_posts"] == 2, r8)
+watch.add_watch(conn, "54", "count", 5, quotes=False)
+ch8 = watch.backfill_change(cfg, conn, "54", "count", 9)
+check("K8 changing 'last N' with quotes off carries the note", "引用" in ch8.get("note", ""), ch8)
+
+def older_ids(uid, n):
+    """Post ids clearly older than the account's added_at (an hour before), so a check against
+    added_at never depends on two clock reads landing in the same millisecond."""
+    w = conn.execute("SELECT added_at FROM watch_users WHERE user_id=?", (uid,)).fetchone()
+    start = int(conn.execute("SELECT MIN(CAST(from_id AS INTEGER)) FROM user_coverage WHERE user_id=?", (uid,)).fetchone()[0])
+    added = datetime.fromisoformat(w["added_at"].replace("Z", "+00:00"))
+    base = min(start, int(watch.snowflake_at(added - timedelta(hours=1))))
+    base -= int(uid) * 10 ** 6            # accounts added in the same millisecond get distinct ids
+    return [base - (k + 1) * 1000 for k in range(n)]
+
+
+# ---- K9 a "last N" that an older version ended short is flagged, not silently re-run --------
+with tx(conn):
+    upsert_user(conn, {"id": "61", "username": "u61", "name": "61"})
+watch.add_watch(conn, "61", "count", 1, quotes=False)
+start9 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='61'").fetchone()[0])
+ids9 = [start9 - 1000, start9 - 2000]                                # quote, then original
+# what the older version left: the quote read and counted as 1 of 1, marked done, nothing kept
+with tx(conn):
+    watch._add_coverage(conn, "61", str(ids9[0]), str(start9), key=watch._wkey(
+        conn.execute("SELECT * FROM watch_users WHERE user_id='61'").fetchone()))
+    conn.execute("UPDATE watch_users SET backfill_progress=1, backfill_done=1, backfill_kept=NULL WHERE user_id='61'")
+connect(cfg.db_path).close()                                         # upgrade: migration runs
+w9 = conn.execute("SELECT * FROM watch_users WHERE user_id='61'").fetchone()
+listed9 = next(x for x in lan.get("/api/watch").json() if x["user_id"] == "61")
+check("K9 upgrade flags the short 'last 1' (kept 0) and keeps it done until the user confirms",
+      w9["backfill_kept"] == 0 and w9["backfill_check"] == 1 and w9["backfill_done"] == 1
+      and listed9["backfill_check"] == 1, dict(w9))
+ch9 = watch.backfill_change(cfg, conn, "61", "count", 1)
+check("K9 re-applying shows a cost (with the quotes note) before anything is read",
+      not ch9["covered"] and ch9["max_usd"] > 0 and "引用" in ch9.get("note", ""), ch9)
+watch.set_backfill(conn, "61", "count", 1)
+tl9 = QuoteTimeline(ids9, ids9[:1], "61", page=2)
+watch.sync_user(tl9, conn, cfg, "61")
+w9 = conn.execute("SELECT * FROM watch_users WHERE user_id='61'").fetchone()
+st9 = {int(r[0]) for r in conn.execute("SELECT tweet_id FROM tweets WHERE author_id='61'")}
+check("K9 after confirming, the original is stored without re-reading the quote",
+      st9 == {ids9[1]} and w9["backfill_done"] == 1 and w9["backfill_check"] == 0
+      and all(int(c.get("until_id", 0)) <= ids9[0] for c in tl9.calls if "since_id" not in c), (st9, dict(w9)))
+
+# ---- K10 an older "last N months" in progress: kept posts are counted before new ones -------
+with tx(conn):
+    upsert_user(conn, {"id": "62", "username": "u62", "name": "62"})
+watch.add_watch(conn, "62", "months", 1)
+ids10 = older_ids("62", 4)
+try:
+    watch.sync_user(QuoteTimeline(ids10, [], "62", page=2, fail_after_pages=1), conn, cfg, "62")
+except BudgetHalt:
+    pass
+conn.execute("UPDATE watch_users SET backfill_kept=NULL WHERE user_id='62'")    # older version
+connect(cfg.db_path).close()
+watch.sync_user(QuoteTimeline(ids10, [], "62", page=2), conn, cfg, "62")
+w10 = conn.execute("SELECT * FROM watch_users WHERE user_id='62'").fetchone()
+check("K10 upgraded months backfill counts the 2 stored before + 2 after", w10["backfill_kept"] == 4, dict(w10))
+watch.set_backfill(conn, "62", "count", 4)
+tl10 = QuoteTimeline(ids10 + [ids10[-1] - 9000, ids10[-1] - 10000], [], "62", page=2)
+watch.sync_user(tl10, conn, cfg, "62")
+n10 = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id='62'").fetchone()[0]
+check("K10 switching to 'last 4' then reads nothing more", n10 == 4 and not [c for c in tl10.calls if "since_id" not in c],
+      (n10, len(tl10.calls)))
+
+# ---- K11 new items between two stored ones with consecutive numbers keep X's order ----------
+setup_mod.missing_scopes = lambda cfg_: set()
+for prefix_, kind_ in (("bookmarks", None), ("likes", "like"), ("mine", "mine")):
+    c11 = fresh_db(f"c11{prefix_}")
+
+    def run11(cli_, c_=c11, kind_=kind_):
+        try:
+            return (sync.sync_bookmarks(cli_, c_, cfg) if kind_ is None
+                    else owned_mod.sync_owned(cli_, c_, cfg, kind_))
+        except BudgetHalt:
+            return None
+    run11(ListCli([31006, 31004, 31003, 31001], prefix=prefix_, size=3, fail_tok="t3"))   # stores A B C
+    final = [31006, 31010, 31009, 31004, 31003, 31001]                                 # A X Y B C D
+    run11(ListCli(final, prefix=prefix_, size=3, pfx="s"))                              # cursor expired
+    sql11 = (BM_ORDER if kind_ is None else
+             f"SELECT tweet_id FROM owned_items WHERE kind='{kind_}' ORDER BY seq DESC")
+    seqs = [r[0] for r in c11.execute(sql11.replace("SELECT tweet_id", "SELECT seq"))]
+    check(f"K11 {prefix_}: A X Y B C D in X's order, all numbers distinct",
+          order(c11, sql11) == [str(i) for i in final] and len(set(seqs)) == len(seqs), (order(c11, sql11), seqs))
+setup_mod.missing_scopes = orig_missing
+
+# ---- K12 upgrade counts pages an older version paid for but had not stored yet -------------
+with tx(conn):
+    upsert_user(conn, {"id": "71", "username": "u71", "name": "71"})
+watch.add_watch(conn, "71", "count", 8)
+w12 = conn.execute("SELECT * FROM watch_users WHERE user_id='71'").fetchone()
+start12 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='71'").fetchone()[0])
+ids12 = older_ids("71", 14)
+# older version: page of 4 stashed with its progress + coverage, then interrupted before storing
+pid12 = stash_(conn, {"data": [{**tweet(i, "71")} for i in ids12[:4]]}, "user", "71", also=lambda c: (
+    watch._add_coverage(c, "71", str(ids12[3]), str(start12), key=watch._wkey(w12)),
+    c.execute("UPDATE watch_users SET backfill_progress=4, backfill_kept=NULL WHERE user_id='71'")))
+connect(cfg.db_path).close()
+k12 = conn.execute("SELECT backfill_kept FROM watch_users WHERE user_id='71'").fetchone()[0]
+tl12 = QuoteTimeline(ids12, [], "71", page=4)
+sync.finish_payload(tl12, conn, pid12)                 # what the next job's replay does
+watch.sync_user(tl12, conn, cfg, "71")
+n12 = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id='71'").fetchone()[0]
+check("K12 stashed-but-unstored page counts toward 'last 8': 8 stored, not 12", k12 == 4 and n12 == 8, (k12, n12))
+
+# ---- K13 an older "last N" that ended because X had no more posts is not flagged -----------
+with tx(conn):
+    upsert_user(conn, {"id": "72", "username": "u72", "name": "72"})
+watch.add_watch(conn, "72", "count", 3, quotes=False)
+id13 = older_ids("72", 1)[0]
+w13 = conn.execute("SELECT * FROM watch_users WHERE user_id='72'").fetchone()
+start13 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='72'").fetchone()[0])
+pid13 = stash_(conn, {"data": [tweet(id13, "72")]}, "user", "72", also=lambda c: watch._add_coverage(
+    c, "72", str(id13), str(start13), key=watch._wkey(w13)))         # the old run's page and its coverage
+log_request("72", "users/tweets:backfill-count", start13, 1)
+sync.finish_payload(tl12, conn, pid13)
+conn.execute("UPDATE watch_users SET backfill_progress=1, backfill_done=1, backfill_kept=NULL WHERE user_id='72'")
+connect(cfg.db_path).close()
+w13 = conn.execute("SELECT * FROM watch_users WHERE user_id='72'").fetchone()
+check("K13 old 'last 3' that read only 1 (timeline ended) is complete, not flagged",
+      w13["backfill_kept"] == 1 and w13["backfill_check"] == 0, dict(w13))
+
+# ---- K14 repair what the first version of the migration wrote (review branch 82eaa79) -------
+with tx(conn):
+    upsert_user(conn, {"id": "73", "username": "u73", "name": "73"})
+watch.add_watch(conn, "73", "count", 8, quotes=False)
+w14 = conn.execute("SELECT * FROM watch_users WHERE user_id='73'").fetchone()
+ids14 = older_ids("73", 14)
+start14 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='73'").fetchone()[0])
+pid14 = stash_(conn, {"data": [tweet(i, "73") for i in ids14[:4]]}, "user", "73", also=lambda c: (
+    watch._add_coverage(c, "73", str(ids14[3]), str(start14), key=watch._wkey(w14)),
+    c.execute("UPDATE watch_users SET backfill_progress=4 WHERE user_id='73'")))
+log_request("73", "users/tweets:backfill-count", start14, 4)
+# 82eaa79 counted 0 (stash skipped); a 'last 1' that had simply ended was flagged as short
+conn.execute("UPDATE watch_users SET backfill_kept=0 WHERE user_id='73'")
+conn.execute("UPDATE watch_users SET backfill_check=1 WHERE user_id='72'")
+set_meta(conn, "backfill_kept_fix", None)
+connect(cfg.db_path).close()
+k14 = conn.execute("SELECT backfill_kept FROM watch_users WHERE user_id='73'").fetchone()[0]
+tl14 = QuoteTimeline(ids14, [], "73", page=4)
+sync.finish_payload(tl14, conn, pid14)
+watch.sync_user(tl14, conn, cfg, "73")
+n14 = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id='73'").fetchone()[0]
+check("K14 counts left by the first migration are repaired once: 'last 8' stores 8, wrong flag cleared",
+      k14 == 4 and n14 == 8 and conn.execute("SELECT backfill_check FROM watch_users WHERE user_id='72'").fetchone()[0] == 0
+      and get_meta(conn, "backfill_kept_fix") == "2", (k14, n14))
+
+# ---- K15 a stashed post deleted locally does not count toward "last N" -----------------------
+with tx(conn):
+    upsert_user(conn, {"id": "74", "username": "u74", "name": "74"})
+watch.add_watch(conn, "74", "count", 8)
+w15 = conn.execute("SELECT * FROM watch_users WHERE user_id='74'").fetchone()
+ids15 = older_ids("74", 14)
+start15 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='74'").fetchone()[0])
+pid15 = stash_(conn, {"data": [tweet(i, "74") for i in ids15[:4]]}, "user", "74", also=lambda c: (
+    watch._add_coverage(c, "74", str(ids15[3]), str(start15), key=watch._wkey(w15)),
+    c.execute("UPDATE watch_users SET backfill_progress=4, backfill_kept=NULL WHERE user_id='74'")))
+conn.execute("INSERT INTO ignored_tweets(tweet_id, ignored_at) VALUES(?, datetime('now'))", (str(ids15[1]),))
+connect(cfg.db_path).close()
+k15 = conn.execute("SELECT backfill_kept FROM watch_users WHERE user_id='74'").fetchone()[0]
+tl15 = QuoteTimeline(ids15, [], "74", page=4)
+sync.finish_payload(tl15, conn, pid15)
+watch.sync_user(tl15, conn, cfg, "74")
+n15 = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id='74'").fetchone()[0]
+check("K15 deleted post in a stashed page is not counted: 'last 8' still stores 8", k15 == 3 and n15 == 8, (k15, n15))
+
+# ---- K16 the repair also fixes counts left after the stash was already stored, and counts
+#          that included a deleted post (databases opened by 82eaa79 / 64224fb) ---------------
+def stashed_legacy(uid, n_new, deleted=None):
+    with tx(conn):
+        upsert_user(conn, {"id": uid, "username": f"u{uid}", "name": uid})
+    watch.add_watch(conn, uid, "count", 8)
+    w_ = conn.execute("SELECT * FROM watch_users WHERE user_id=?", (uid,)).fetchone()
+    ids_ = older_ids(uid, 14)
+    start_ = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id=?", (uid,)).fetchone()[0])
+    pid_ = stash_(conn, {"data": [tweet(i, uid) for i in ids_[:4]]}, "user", uid, also=lambda c: (
+        watch._add_coverage(c, uid, str(ids_[3]), str(start_), key=watch._wkey(w_)),
+        c.execute("UPDATE watch_users SET backfill_progress=4 WHERE user_id=?", (uid,))))
+    if deleted is not None:
+        conn.execute("INSERT INTO ignored_tweets(tweet_id, ignored_at) VALUES(?, datetime('now'))", (str(ids_[deleted]),))
+    return ids_, pid_
+
+
+ids16a, pid16a = stashed_legacy("75", 4)
+sync.finish_payload(QuoteTimeline(ids16a, [], "75", page=4), conn, pid16a)   # 82eaa79 replayed the page
+conn.execute("UPDATE watch_users SET backfill_kept=0 WHERE user_id='75'")    # ... after counting 0
+ids16b, pid16b = stashed_legacy("76", 4, deleted=1)
+conn.execute("UPDATE watch_users SET backfill_kept=4 WHERE user_id='76'")    # 64224fb counted the deleted one
+set_meta(conn, "backfill_kept_fix", 1)                                         # repair of 7d0c3c1 already ran
+connect(cfg.db_path).close()
+k16 = {u: conn.execute("SELECT backfill_kept FROM watch_users WHERE user_id=?", (u,)).fetchone()[0] for u in ("75", "76")}
+tl16b = QuoteTimeline(ids16b, [], "76", page=4)
+sync.finish_payload(tl16b, conn, pid16b)
+watch.sync_user(QuoteTimeline(ids16a, [], "75", page=4), conn, cfg, "75")
+watch.sync_user(tl16b, conn, cfg, "76")
+n16 = {u: conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id=?", (u,)).fetchone()[0] for u in ("75", "76")}
+check("K16 repair recounts: stash already stored -> 4, deleted post excluded -> 3; both 'last 8' store 8",
+      k16 == {"75": 4, "76": 3} and n16 == {"75": 8, "76": 8} and get_meta(conn, "backfill_kept_fix") == "2", (k16, n16))
+
+# ---- K17 control: quotes stored earlier (quotes kept) do not count toward a later "last N"
+#          that skips quotes, also when a review-build database is recounted -----------------
+with tx(conn):
+    upsert_user(conn, {"id": "78", "username": "u78", "name": "78"})
+watch.add_watch(conn, "78", "count", 2, quotes=True)
+ids17 = older_ids("78", 9)          # q q (stored while quotes were kept) q q (skipped later) o o o o o
+
+
+class StopAfterFirstOriginal(QuoteTimeline):
+    """Interrupts the run on the request after the page holding the first original."""
+    def get(self, path, params, kind, endpoint=None):
+        if getattr(self, "seen_original", False) and path.endswith("/tweets"):
+            raise BudgetHalt("simulated stop")
+        r = super().get(path, params, kind, endpoint)
+        if any(t["id"] == str(ids17[4]) for t in r.get("data") or []):
+            self.seen_original = True
+        return r
+
+
+watch.sync_user(QuoteTimeline(ids17, ids17[:4], "78", page=1), conn, cfg, "78")       # stores the newest 2 quotes
+watch.add_watch(conn, "78", "count", 4, quotes=False)                                 # then: skip quotes, last 4
+try:
+    watch.sync_user(StopAfterFirstOriginal(ids17, ids17[:4], "78", page=1), conn, cfg, "78")
+except BudgetHalt:
+    pass
+before17 = conn.execute("SELECT backfill_kept FROM watch_users WHERE user_id='78'").fetchone()[0]
+set_meta(conn, "backfill_kept_fix", 1)                       # a review-build database being upgraded
+connect(cfg.db_path).close()
+after17 = conn.execute("SELECT backfill_kept FROM watch_users WHERE user_id='78'").fetchone()[0]
+watch.sync_user(QuoteTimeline(ids17, ids17[:4], "78", page=1), conn, cfg, "78")
+orig17 = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id='78' AND quoted_id IS NULL").fetchone()[0]
+w17 = conn.execute("SELECT * FROM watch_users WHERE user_id='78'").fetchone()
+check("K17 earlier quotes are not counted: kept stays 1 through the upgrade, 4 originals stored",
+      before17 == 1 and after17 == 1 and orig17 == 4 and w17["backfill_done"] == 1, (before17, after17, orig17))
+
+# ---- K18 a database coming from a release is counted once and not recounted ----------------
+fresh18 = TMP / "release.db"
+c18 = connect(fresh18)
+check("K18 a new / release database skips the review-build repair",
+      get_meta(c18, "backfill_kept_fix") == "2"
+      and "backfill_check" in {r[1] for r in c18.execute("PRAGMA table_info(watch_users)")})
+c18.close()
+
+# ---- K19 / K20 release database: filters widened after an incremental sync, so the backfill
+#          started where the old filters last synced (not at added_at), then interrupted -------
+def widened_backfill(uid, *, quotes_after, replies_after, quote_ids_every=0):
+    with tx(conn):
+        upsert_user(conn, {"id": uid, "username": f"u{uid}", "name": uid})
+    watch.add_watch(conn, uid, "now", None, quotes=False)
+    w0 = conn.execute("SELECT * FROM watch_users WHERE user_id=?", (uid,)).fetchone()
+    start_ = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id=?", (uid,)).fetchone()[0])
+    top_ = start_ + 50_000_000 + int(uid) * 10 ** 6
+    with tx(conn):                                   # an incremental sync with the old filters
+        watch._add_coverage(conn, uid, str(start_), str(top_), key=watch._wkey(w0))
+    watch.add_watch(conn, uid, "count", 8, quotes=quotes_after, replies=replies_after)   # history read again
+    ids_ = [top_ - (k + 1) * 1000 for k in range(16)]
+    quotes_ = ids_[::quote_ids_every] if quote_ids_every else []
+    try:
+        watch.sync_user(QuoteTimeline(ids_, quotes_, uid, page=4, fail_after_pages=1), conn, cfg, uid)
+    except BudgetHalt:
+        pass
+    live = conn.execute("SELECT backfill_kept FROM watch_users WHERE user_id=?", (uid,)).fetchone()[0]
+    conn.execute("UPDATE watch_users SET backfill_kept=NULL WHERE user_id=?", (uid,))   # as from 54441eb
+    connect(cfg.db_path).close()
+    up = conn.execute("SELECT backfill_kept FROM watch_users WHERE user_id=?", (uid,)).fetchone()[0]
+    watch.sync_user(QuoteTimeline(ids_, quotes_, uid, page=4), conn, cfg, uid)
+    stored = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id=?", (uid,)).fetchone()[0]
+    return live, up, stored, ids_[0] > start_
+
+
+live19, up19, n19, above19 = widened_backfill("81", quotes_after=True, replies_after=False)
+check("K19 quotes turned on after a sync: the 4 posts read count after the upgrade, 'last 8' stores 8",
+      above19 and live19 == 4 and up19 == 4 and n19 == 8, (live19, up19, n19))
+live20, up20, n20, _ = widened_backfill("82", quotes_after=False, replies_after=True, quote_ids_every=4)
+check("K20 same with quotes skipped (count from the old filters' end): 3 kept stay 3, 8 originals stored",
+      live20 == 3 and up20 == 3 and n20 == 8, (live20, up20, n20))
+
+w21 = dict(conn.execute("SELECT * FROM watch_users WHERE user_id='82'").fetchone())
+for k_, (until_, items_) in enumerate([(900_000, 5), (800_000, 5), (700_000, 4), (600_000, 4)]):
+    log_request("82x", "users/tweets:backfill-count", until_, items_)
+w21["user_id"] = "82x"
+check("K21 the batch start is where the last requests add up to what it read",
+      watch._batch_origin(conn, w21, 8) == 700_000 and watch._batch_origin(conn, w21, 9) == 800_000
+      and watch._batch_origin(conn, w21, 99) is None)
+
+# ---- K22 / K23 release database: account re-added for a second "last N" batch -------------
+def readded_batch(uid, drop_log=False):
+    with tx(conn):
+        upsert_user(conn, {"id": uid, "username": f"u{uid}", "name": uid})
+    watch.add_watch(conn, uid, "count", 4, quotes=False)
+    ids_ = older_ids(uid, 20)                                   # o o o o | q o q o | o x 12
+    quotes_ = [ids_[4], ids_[6]]
+    watch.sync_user(QuoteTimeline(ids_, quotes_, uid, page=4), conn, cfg, uid)       # batch 1: 4 originals
+    watch.add_watch(conn, uid, "count", 8, quotes=False)                             # re-added: batch 2
+    try:
+        watch.sync_user(QuoteTimeline(ids_, quotes_, uid, page=4, fail_after_pages=1), conn, cfg, uid)
+    except BudgetHalt:
+        pass
+    live = conn.execute("SELECT backfill_kept FROM watch_users WHERE user_id=?", (uid,)).fetchone()[0]
+    conn.execute("UPDATE watch_users SET backfill_kept=NULL WHERE user_id=?", (uid,))   # as from 54441eb
+    if drop_log:
+        conn.execute("DELETE FROM api_calls WHERE job_key=?", (f"user:{uid}",))
+    connect(cfg.db_path).close()
+    return ids_, quotes_, live
+
+
+ids22, q22, live22 = readded_batch("84")
+w22 = conn.execute("SELECT * FROM watch_users WHERE user_id='84'").fetchone()
+watch.sync_user(QuoteTimeline(ids22, q22, "84", page=4), conn, cfg, "84")
+n22 = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id='84'").fetchone()[0]
+check("K22 re-added account: only this batch counts (2), so batch 2 still stores 8 (12 in all)",
+      live22 == 2 and w22["backfill_kept"] == 2 and w22["backfill_check"] == 0 and n22 == 12,
+      (live22, w22["backfill_kept"], n22))
+
+ids23, q23, _ = readded_batch("85", drop_log=True)
+w23 = conn.execute("SELECT * FROM watch_users WHERE user_id='85'").fetchone()
+tl23 = QuoteTimeline(ids23, q23, "85", page=4)
+r23 = watch.sync_user(tl23, conn, cfg, "85")
+listed23 = next(x for x in lan.get("/api/watch").json() if x["user_id"] == "85")
+check("K23 no request log to tell the batch apart: the backfill pauses and asks, nothing is read",
+      w23["backfill_check"] == 1 and w23["backfill_done"] == 0 and r23.get("backfill") == {"paused": "needs confirmation"}
+      and not [c for c in tl23.calls if "since_id" not in c] and listed23["backfill_check"] == 1, (dict(w23), r23))
+ch23 = watch.backfill_change(cfg, conn, "85", "count", 8)
+watch.set_backfill(conn, "85", "count", 8)
+watch.sync_user(QuoteTimeline(ids23, q23, "85", page=4), conn, cfg, "85")
+n23 = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id='85'").fetchone()[0]
+check("K23 after the user confirms (cost shown first), it stores 8 more as the page said",
+      not ch23["covered"] and ch23["max_usd"] > 0 and n23 == 4 + 2 + 8, (ch23, n23))
+
+# ---- K4 a budget halt in the paid part still downloads media of posts already stored -------
+from xbackup import jobs as jobs_mod  # noqa: E402
+
+
+class MediaPageCli(ListCli):
+    def get(self, path, params, kind, endpoint=None):
+        r = super().get(path, params, kind, endpoint)
+        if endpoint.startswith("bookmarks:"):
+            for t in r["data"]:
+                t["attachments"] = {"media_keys": [f"mk{t['id']}"]}
+            r["includes"] = {"media": [{"media_key": f"mk{t['id']}", "type": "photo",
+                                        "url": f"https://pbs.twimg.com/media/{t['id']}.jpg"} for t in r["data"]]}
+        return r
+
+
+orig_sb, orig_rm, orig_bal4 = jobs_mod.sync_bookmarks, jobs_mod.run_media, XClient.balance
+XClient.balance = lambda self, record=True: 100.0
+set_meta(conn, "bookmarks_inc_resume", None)
+conn.execute("UPDATE sync_state SET cursor=NULL WHERE job_key='bookmarks'")
+seen4 = []
+jobs_mod.sync_bookmarks = lambda cli_, c_, cfg_: sync.sync_bookmarks(
+    MediaPageCli([9702, 9701], size=1, fail_tok="t1"), c_, cfg_)
+
+
+def fake_media(c_, cfg_, **k):
+    seen4.append(c_.execute("SELECT download_status FROM media WHERE media_key='mk9702'").fetchone())
+    return {"done": 1}
+
+
+jobs_mod.run_media = fake_media
+try:
+    jobs_mod.run(cfg, "bookmarks")
+    halted4 = False
+except BudgetHalt:
+    halted4 = True
+row4 = conn.execute("SELECT status, summary_json FROM job_runs WHERE job_key='bookmarks' ORDER BY id DESC").fetchone()
+check("K4 budget halt: media of the stored page still runs, the job still reports 'halted'",
+      halted4 and seen4 and seen4[0] is not None and seen4[0][0] == "pending" and row4["status"] == "halted"
+      and json.loads(row4["summary_json"]).get("media") == {"done": 1}, (seen4, dict(row4)))
+
+
+def media_down(c_, cfg_, **k):
+    raise RuntimeError("cdn down")
+
+
+def halt_now(cli_, c_, cfg_):
+    raise BudgetHalt("simulated stop")
+
+
+jobs_mod.sync_bookmarks, jobs_mod.run_media = halt_now, media_down
+try:
+    jobs_mod.run(cfg, "bookmarks")
+    err4 = None
+except Exception as e:
+    err4 = e
+row4 = conn.execute("SELECT status, summary_json FROM job_runs WHERE job_key='bookmarks' ORDER BY id DESC").fetchone()
+check("K4 media failing too: both errors can be found (halt raised, media error in the record)",
+      isinstance(err4, BudgetHalt) and row4["status"] == "halted"
+      and "cdn down" in json.loads(row4["summary_json"])["media"]["error"], (err4, dict(row4)))
+jobs_mod.sync_bookmarks, jobs_mod.run_media, XClient.balance = orig_sb, orig_rm, orig_bal4
 
 print()
 failed = [n for n, ok in results if not ok]

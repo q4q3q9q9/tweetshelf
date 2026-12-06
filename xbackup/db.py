@@ -53,6 +53,11 @@ _ADDED = [
     ("pending_payloads", "progress", "TEXT"),
     ("api_calls", "owner", "TEXT"), ("api_calls", "stage", "TEXT"),
     ("watch_users", "backfill_progress", "INTEGER NOT NULL DEFAULT 0"),
+    # posts the backfill kept (the account's settings); NULL = counted by an older version
+    ("watch_users", "backfill_kept", "INTEGER"),
+    # 1 = an older version ended this "last N" short (it counted skipped quotes): shown in the
+    # account list so the user can re-apply it after seeing the cost
+    ("watch_users", "backfill_check", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 
@@ -87,11 +92,52 @@ def _migrate(conn) -> None:
             INSERT INTO tweet_sources SELECT tweet_id, source, source_ref, first_seen_at FROM tweet_sources_old;
             DROP TABLE tweet_sources_old;
             COMMIT;""")
+    # backfill_check exists only in databases a review-branch build (82eaa79..15b5f6e) opened
+    review_build = "backfill_check" in {r[1] for r in conn.execute("PRAGMA table_info(watch_users)")}
     for table, col, typ in _ADDED:
         cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         if col not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+    _init_backfill_kept(conn, review_build)
     _unescape_stored_text(conn)
+
+
+def _short(w, kept: int | None) -> bool:
+    """backfill_check for an upgraded account (the user confirms before anything is read):
+    * a finished "last N" an older version stopped once it had *read* N (skipped quotes
+      included) with fewer kept -- reading fewer than N means X had no more posts: complete;
+    * an unfinished "last N" whose kept count could not be recovered (kept is None; other modes
+      do not use the count)."""
+    if kept is None:
+        if not w["backfill_done"]:
+            return w["backfill_mode"] == "count"
+        kept = -1                       # finished, count unknown: short if the old quota was read
+    want = int(w["backfill_value"] or 0)
+    return bool(w["backfill_mode"] == "count" and w["backfill_done"] and not w["keep_quotes"]
+                and kept < want and int(w["backfill_progress"] or 0) >= want)
+
+
+def _init_backfill_kept(conn, review_build: bool = False) -> None:
+    """Accounts archived by a version without backfill_kept: count what their backfill kept
+    before any run adds to it, and flag a "last N" that an older version ended short."""
+    from .watch import legacy_kept
+    for w in conn.execute("SELECT * FROM watch_users WHERE backfill_kept IS NULL").fetchall():
+        n = legacy_kept(conn, w)
+        conn.execute("UPDATE watch_users SET backfill_kept=?, backfill_check=? WHERE user_id=?",
+                     (n or 0, int(_short(w, n)), w["user_id"]))
+    if get_meta(conn, "backfill_kept_fix") != "2":
+        # once, and only for databases a review-branch build opened (never released): earlier
+        # versions of this migration left wrong counts -- stashed pages skipped (stored later or
+        # not), deleted posts counted, runs that simply reached the end flagged. Count those
+        # accounts again from what their backfill holds now (stored + stashed below the start
+        # point that the current settings keep, deleted posts excluded, never more than read)
+        # and keep a flag only where the run is still short by that count. Databases coming
+        # from a release were counted once just above and are not touched again.
+        for w in (conn.execute("SELECT * FROM watch_users").fetchall() if review_build else []):
+            n = legacy_kept(conn, w)
+            conn.execute("UPDATE watch_users SET backfill_kept=?, backfill_check=? WHERE user_id=?",
+                         (n or 0, int(_short(w, n) and (bool(w["backfill_check"]) or n is None)), w["user_id"]))
+        set_meta(conn, "backfill_kept_fix", 2)
 
 
 def _unescape_stored_text(conn) -> None:
