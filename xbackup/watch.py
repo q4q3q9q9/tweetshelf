@@ -238,31 +238,62 @@ def add_watch(conn, user_id: str, mode: str, value: int | None, *, retweets=Fals
                 replies=replies, quotes=quotes))
 
 
+def _backfill_origin(conn, w) -> int:
+    """Newest end (exclusive) of the account's current backfill. Usually the moment it was added;
+    after its filters were widened (history read again) it is where the old filters last synced.
+    Taken from the request log (every backfill request carries until_id), else from coverage."""
+    uid = w["user_id"]
+    origin = int(snowflake_at(datetime.fromisoformat(w["added_at"].replace("Z", "+00:00"))))
+    logged = conn.execute(
+        """SELECT MAX(CAST(json_extract(params_json, '$.until_id') AS INTEGER)) FROM api_calls
+           WHERE job_key=? AND endpoint LIKE '%:backfill-%' AND http_status=200""", (f"user:{uid}",)).fetchone()[0]
+    if logged:
+        return max(origin, int(logged))
+    key = _wkey(w)
+    for r in conn.execute("""SELECT filters, MAX(CAST(to_id AS INTEGER)) AS top FROM user_coverage
+                             WHERE user_id=? AND filters<>? GROUP BY filters""", (uid, key)).fetchall():
+        if not covers(r["filters"], key):        # filters that kept less: the backfill restarted from their end
+            origin = max(origin, int(r["top"]))
+    return origin
+
+
 def legacy_kept(conn, w) -> int:
-    """Versions before backfill_kept counted every post read (filtered quotes too) in
-    backfill_progress. What their backfill kept is what is stored below the account's start
-    point -- plus pages it paid for and stashed but had not stored yet (their progress was
-    already counted; replaying them later adds nothing) -- never more than was read. Only
-    posts the account's current settings keep count: quotes stored while quotes were kept do
-    not count toward a "last N" that skips quotes."""
+    """Versions before backfill_kept counted every post read in backfill_progress, filtered
+    quotes too. Recover how many of them the current backfill kept:
+
+    * quotes kept: nothing was dropped locally (retweets / replies are excluded on X's side), so
+      every post read was kept -- except stashed ones deleted since (replay skips them).
+    * quotes skipped: count the posts stored or stashed between the bottom of the coverage and
+      the backfill's start that the current settings keep (quotes stored while quotes were kept
+      do not count), deleted ones excluded, never more than was read."""
     import json
     read = int(w["backfill_progress"] or 0)
     if not read:
         return 0
     uid = w["user_id"]
-    start = int(snowflake_at(datetime.fromisoformat(w["added_at"].replace("Z", "+00:00"))))
+    origin = _backfill_origin(conn, w)
+    stashed, deleted = set(), 0
+    for r in conn.execute("SELECT payload FROM pending_payloads WHERE source='user' AND source_ref=?", (uid,)):
+        data = json.loads(r["payload"]).get("data") or []
+        for t in (data if isinstance(data, list) else [data]):
+            if not t.get("id") or int(t["id"]) >= origin or t.get("author_id") not in (uid, None):
+                continue
+            if conn.execute("SELECT 1 FROM ignored_tweets WHERE tweet_id=?", (t["id"],)).fetchone():
+                deleted += 1
+            elif _keep(t, w):
+                stashed.add(t["id"])
+    if w["keep_quotes"]:
+        return max(0, read - deleted)
+    bottom = conn.execute("SELECT MIN(CAST(from_id AS INTEGER)) FROM user_coverage WHERE user_id=? AND filters=?",
+                          (uid, _wkey(w))).fetchone()[0]
     kept = ("" + ("" if w["keep_quotes"] else " AND t.quoted_id IS NULL")
             + ("" if w["include_retweets"] else " AND t.retweeted_id IS NULL")
             + ("" if w["include_replies"] else " AND t.reply_to_id IS NULL"))
     ids = {r[0] for r in conn.execute(
         """SELECT t.tweet_id FROM tweets t JOIN tweet_sources s ON s.tweet_id=t.tweet_id AND s.source='user'
-           WHERE t.author_id=? AND CAST(t.tweet_id AS INTEGER) < ?""" + kept, (uid, start))}
-    for r in conn.execute("SELECT payload FROM pending_payloads WHERE source='user' AND source_ref=?", (uid,)):
-        data = json.loads(r["payload"]).get("data") or []
-        ids |= {t["id"] for t in (data if isinstance(data, list) else [data])
-                if t.get("id") and int(t["id"]) < start and t.get("author_id") in (uid, None) and _keep(t, w)
-                and not conn.execute("SELECT 1 FROM ignored_tweets WHERE tweet_id=?", (t["id"],)).fetchone()}
-    return min(len(ids), read)
+           WHERE t.author_id=? AND CAST(t.tweet_id AS INTEGER) < ? AND CAST(t.tweet_id AS INTEGER) >= ?""" + kept,
+        (uid, origin, int(bottom) if bottom is not None else 0))}
+    return min(len(ids | stashed), read)
 
 
 def backfill_kept(conn, w, save: bool = False) -> int:

@@ -2047,7 +2047,11 @@ check("K12 stashed-but-unstored page counts toward 'last 8': 8 stored, not 12", 
 with tx(conn):
     upsert_user(conn, {"id": "72", "username": "u72", "name": "72"})
 watch.add_watch(conn, "72", "count", 3, quotes=False)
-pid13 = stash_(conn, {"data": [tweet(older_ids("72", 1)[0], "72")]}, "user", "72")
+id13 = older_ids("72", 1)[0]
+w13 = conn.execute("SELECT * FROM watch_users WHERE user_id='72'").fetchone()
+start13 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='72'").fetchone()[0])
+pid13 = stash_(conn, {"data": [tweet(id13, "72")]}, "user", "72", also=lambda c: watch._add_coverage(
+    c, "72", str(id13), str(start13), key=watch._wkey(w13)))         # the old run's page and its coverage
 sync.finish_payload(tl12, conn, pid13)
 conn.execute("UPDATE watch_users SET backfill_progress=1, backfill_done=1, backfill_kept=NULL WHERE user_id='72'")
 connect(cfg.db_path).close()
@@ -2173,6 +2177,48 @@ check("K18 a new / release database skips the review-build repair",
       get_meta(c18, "backfill_kept_fix") == "2"
       and "backfill_check" in {r[1] for r in c18.execute("PRAGMA table_info(watch_users)")})
 c18.close()
+
+# ---- K19 / K20 release database: filters widened after an incremental sync, so the backfill
+#          started where the old filters last synced (not at added_at), then interrupted -------
+def widened_backfill(uid, *, quotes_after, replies_after, quote_ids_every=0):
+    with tx(conn):
+        upsert_user(conn, {"id": uid, "username": f"u{uid}", "name": uid})
+    watch.add_watch(conn, uid, "now", None, quotes=False)
+    w0 = conn.execute("SELECT * FROM watch_users WHERE user_id=?", (uid,)).fetchone()
+    start_ = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id=?", (uid,)).fetchone()[0])
+    top_ = start_ + 50_000_000 + int(uid) * 10 ** 6
+    with tx(conn):                                   # an incremental sync with the old filters
+        watch._add_coverage(conn, uid, str(start_), str(top_), key=watch._wkey(w0))
+    watch.add_watch(conn, uid, "count", 8, quotes=quotes_after, replies=replies_after)   # history read again
+    ids_ = [top_ - (k + 1) * 1000 for k in range(16)]
+    quotes_ = ids_[::quote_ids_every] if quote_ids_every else []
+    try:
+        watch.sync_user(QuoteTimeline(ids_, quotes_, uid, page=4, fail_after_pages=1), conn, cfg, uid)
+    except BudgetHalt:
+        pass
+    live = conn.execute("SELECT backfill_kept FROM watch_users WHERE user_id=?", (uid,)).fetchone()[0]
+    conn.execute("UPDATE watch_users SET backfill_kept=NULL WHERE user_id=?", (uid,))   # as from 54441eb
+    connect(cfg.db_path).close()
+    up = conn.execute("SELECT backfill_kept FROM watch_users WHERE user_id=?", (uid,)).fetchone()[0]
+    watch.sync_user(QuoteTimeline(ids_, quotes_, uid, page=4), conn, cfg, uid)
+    stored = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id=?", (uid,)).fetchone()[0]
+    return live, up, stored, ids_[0] > start_
+
+
+live19, up19, n19, above19 = widened_backfill("81", quotes_after=True, replies_after=False)
+check("K19 quotes turned on after a sync: the 4 posts read count after the upgrade, 'last 8' stores 8",
+      above19 and live19 == 4 and up19 == 4 and n19 == 8, (live19, up19, n19))
+live20, up20, n20, _ = widened_backfill("82", quotes_after=False, replies_after=True, quote_ids_every=4)
+check("K20 same with quotes skipped (count from the old filters' end): 3 kept stay 3, 8 originals stored",
+      live20 == 3 and up20 == 3 and n20 == 8, (live20, up20, n20))
+
+w21 = conn.execute("SELECT * FROM watch_users WHERE user_id='82'").fetchone()
+o21 = watch._backfill_origin(conn, w21) + 7000
+conn.execute("""INSERT INTO api_calls(called_at, job_key, endpoint, http_status, params_json)
+                VALUES(datetime('now'), 'user:82', 'users/tweets:backfill-count', 200, ?)""",
+             (json.dumps({"until_id": str(o21), "max_results": 5}),))
+check("K21 the backfill start is read from the request log when it is there",
+      watch._backfill_origin(conn, w21) == o21)
 
 # ---- K4 a budget halt in the paid part still downloads media of posts already stored -------
 from xbackup import jobs as jobs_mod  # noqa: E402
