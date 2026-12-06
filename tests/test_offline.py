@@ -1942,6 +1942,78 @@ watch.add_watch(conn, "54", "count", 5, quotes=False)
 ch8 = watch.backfill_change(cfg, conn, "54", "count", 9)
 check("K8 changing 'last N' with quotes off carries the note", "引用" in ch8.get("note", ""), ch8)
 
+# ---- K9 a "last N" that an older version ended short is flagged, not silently re-run --------
+with tx(conn):
+    upsert_user(conn, {"id": "61", "username": "u61", "name": "61"})
+watch.add_watch(conn, "61", "count", 1, quotes=False)
+start9 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='61'").fetchone()[0])
+ids9 = [start9 - 1000, start9 - 2000]                                # quote, then original
+# what the older version left: the quote read and counted as 1 of 1, marked done, nothing kept
+with tx(conn):
+    watch._add_coverage(conn, "61", str(ids9[0]), str(start9), key=watch._wkey(
+        conn.execute("SELECT * FROM watch_users WHERE user_id='61'").fetchone()))
+    conn.execute("UPDATE watch_users SET backfill_progress=1, backfill_done=1, backfill_kept=NULL WHERE user_id='61'")
+connect(cfg.db_path).close()                                         # upgrade: migration runs
+w9 = conn.execute("SELECT * FROM watch_users WHERE user_id='61'").fetchone()
+listed9 = next(x for x in lan.get("/api/watch").json() if x["user_id"] == "61")
+check("K9 upgrade flags the short 'last 1' (kept 0) and keeps it done until the user confirms",
+      w9["backfill_kept"] == 0 and w9["backfill_check"] == 1 and w9["backfill_done"] == 1
+      and listed9["backfill_check"] == 1, dict(w9))
+ch9 = watch.backfill_change(cfg, conn, "61", "count", 1)
+check("K9 re-applying shows a cost (with the quotes note) before anything is read",
+      not ch9["covered"] and ch9["max_usd"] > 0 and "引用" in ch9.get("note", ""), ch9)
+watch.set_backfill(conn, "61", "count", 1)
+tl9 = QuoteTimeline(ids9, ids9[:1], "61", page=2)
+watch.sync_user(tl9, conn, cfg, "61")
+w9 = conn.execute("SELECT * FROM watch_users WHERE user_id='61'").fetchone()
+st9 = {int(r[0]) for r in conn.execute("SELECT tweet_id FROM tweets WHERE author_id='61'")}
+check("K9 after confirming, the original is stored without re-reading the quote",
+      st9 == {ids9[1]} and w9["backfill_done"] == 1 and w9["backfill_check"] == 0
+      and all(int(c.get("until_id", 0)) <= ids9[0] for c in tl9.calls if "since_id" not in c), (st9, dict(w9)))
+
+# ---- K10 an older "last N months" in progress: kept posts are counted before new ones -------
+with tx(conn):
+    upsert_user(conn, {"id": "62", "username": "u62", "name": "62"})
+watch.add_watch(conn, "62", "months", 1)
+start10 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='62'").fetchone()[0])
+ids10 = [start10 - (k + 1) * 1000 for k in range(4)]
+try:
+    watch.sync_user(QuoteTimeline(ids10, [], "62", page=2, fail_after_pages=1), conn, cfg, "62")
+except BudgetHalt:
+    pass
+conn.execute("UPDATE watch_users SET backfill_kept=NULL WHERE user_id='62'")    # older version
+connect(cfg.db_path).close()
+watch.sync_user(QuoteTimeline(ids10, [], "62", page=2), conn, cfg, "62")
+w10 = conn.execute("SELECT * FROM watch_users WHERE user_id='62'").fetchone()
+check("K10 upgraded months backfill counts the 2 stored before + 2 after", w10["backfill_kept"] == 4, dict(w10))
+watch.set_backfill(conn, "62", "count", 4)
+tl10 = QuoteTimeline(ids10 + [start10 - 9000, start10 - 10000], [], "62", page=2)
+watch.sync_user(tl10, conn, cfg, "62")
+n10 = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id='62'").fetchone()[0]
+check("K10 switching to 'last 4' then reads nothing more", n10 == 4 and not [c for c in tl10.calls if "since_id" not in c],
+      (n10, len(tl10.calls)))
+
+# ---- K11 new items between two stored ones with consecutive numbers keep X's order ----------
+setup_mod.missing_scopes = lambda cfg_: set()
+for prefix_, kind_ in (("bookmarks", None), ("likes", "like"), ("mine", "mine")):
+    c11 = fresh_db(f"c11{prefix_}")
+
+    def run11(cli_, c_=c11, kind_=kind_):
+        try:
+            return (sync.sync_bookmarks(cli_, c_, cfg) if kind_ is None
+                    else owned_mod.sync_owned(cli_, c_, cfg, kind_))
+        except BudgetHalt:
+            return None
+    run11(ListCli([31006, 31004, 31003, 31001], prefix=prefix_, size=3, fail_tok="t3"))   # stores A B C
+    final = [31006, 31010, 31009, 31004, 31003, 31001]                                 # A X Y B C D
+    run11(ListCli(final, prefix=prefix_, size=3, pfx="s"))                              # cursor expired
+    sql11 = (BM_ORDER if kind_ is None else
+             f"SELECT tweet_id FROM owned_items WHERE kind='{kind_}' ORDER BY seq DESC")
+    seqs = [r[0] for r in c11.execute(sql11.replace("SELECT tweet_id", "SELECT seq"))]
+    check(f"K11 {prefix_}: A X Y B C D in X's order, all numbers distinct",
+          order(c11, sql11) == [str(i) for i in final] and len(set(seqs)) == len(seqs), (order(c11, sql11), seqs))
+setup_mod.missing_scopes = orig_missing
+
 # ---- K4 a budget halt in the paid part still downloads media of posts already stored -------
 from xbackup import jobs as jobs_mod  # noqa: E402
 

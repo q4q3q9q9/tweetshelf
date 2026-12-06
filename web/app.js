@@ -734,7 +734,9 @@
 
   // "全部 · 省钱" finished with far fewer posts than the account has: most of its recent activity
   // is replies / retweets, which count against X's 800 limit
-  const fewHint = w => w.backfill_mode === "all" && w.backfill_done && w.tweet_count
+  const fewHint = w => w.backfill_check
+    ? `<br><span class="warn-text">旧版本少存了：只存了 ${w.backfill_kept || 0} 条（设的是 ${w.backfill_value} 条），跳过的引用被算进去了。勾选后再应用一次「最近 ${w.backfill_value} 条」可以补齐，会先显示费用</span>`
+    : w.backfill_mode === "all" && w.backfill_done && w.tweet_count
     && (w.backfill_progress || 0) < Math.min(w.tweet_count, 800) / 2
     ? `<br><span class="warn-text">只拿到 ${w.backfill_progress || 0} 条，多半是回复/转推太多；可改成「全部 · 完整」</span>`
     : w.backfill_mode === "all-max" && w.backfill_done && (w.reached || 0) < 4 && w.older_missing
@@ -765,17 +767,32 @@
         ${mode === "count" || mode === "months" ? `<label class="field"><span>${mode === "count" ? "条数" : "月数"}</span><input id="w-value" type="number" min="1" value="${esc(val)}"></label>` : ""}</div>
       <div class="row"><label class="check"><input type="checkbox" id="w-rt" ${(T.rt ?? d["watch.default_retweets"]) ? "checked" : ""}>抓转推</label><label class="check"><input type="checkbox" id="w-rp" ${(T.rp ?? d["watch.default_replies"]) ? "checked" : ""}>抓回复</label><label class="check"><input type="checkbox" id="w-qt" ${(T.qt ?? true) ? "checked" : ""}>保留引用转推</label></div>
       <div class="row"><span class="muted" id="w-est">${estText(T.est)}</span><span style="flex:1"></span>
-        <button class="tool" id="w-cancel">取消</button><button class="tool primary" id="w-add">确认添加</button></div></div></div>`;
+        <button class="tool" id="w-cancel">取消</button><button class="tool primary" id="w-add" ${T.est && T.estFor === T.estKey ? "" : "disabled"}>确认添加</button></div></div></div>`;
   }
   function estText(e) {
     return e ? `预计最多 ${e.max_posts} 条，约 ${money3(e.max_usd)}（按本地平均每条 ${e.avg_media} 个媒体估算；作者资料和被引用推文另算）${e.note ? "。" + e.note : ""}` : "";
   }
+  // what the add form currently asks for; a cost shown or confirmed must belong to exactly this
+  function candForm() {
+    const g = id => document.getElementById(id);
+    const mode = g("w-mode")?.value ?? T.mode ?? S.settings["watch.default_backfill"];
+    const vEl = g("w-value"), qt = g("w-qt");
+    return { user_id: T.cand?.id, mode, value: vEl ? Number(vEl.value) : null, quotes: qt ? qt.checked : (T.qt ?? true) };
+  }
   async function updateEstimate() {
     if (!T.cand) return;
-    const mode = T.mode ?? S.settings["watch.default_backfill"], value = T.value ?? S.settings["watch.default_value"];
-    const qt = document.getElementById("w-qt"), quotes = qt ? qt.checked : (T.qt ?? true);
-    try { T.est = await api("/api/watch/estimate", { method: "POST", body: { user_id: T.cand.id, mode, value, quotes } }); } catch { T.est = null; }
-    const el = document.getElementById("w-est"); if (el && T.est) el.textContent = estText(T.est);
+    const body = candForm(), key = JSON.stringify(body);
+    T.estKey = key; T.est = null;          // the old quote no longer applies: hide it, block "确认添加"
+    const el = document.getElementById("w-est"), btn = document.getElementById("w-add");
+    if (el) el.textContent = "正在计算费用…";
+    if (btn) btn.disabled = true;
+    let est = null;
+    try { est = await api("/api/watch/estimate", { method: "POST", body }); } catch { est = null; }
+    if (T.estKey !== key) return;          // an answer for an older form state: ignore it
+    T.est = est; T.estFor = key;
+    const el2 = document.getElementById("w-est"), btn2 = document.getElementById("w-add");
+    if (el2) el2.textContent = est ? estText(est) : "费用算不出来，请稍后再试";
+    if (btn2) btn2.disabled = !est;
   }
 
   // ------------------------------------------------------------------ costs page
@@ -1116,6 +1133,7 @@
         toast(`已开始抓取 ${r.added} 人，停止 ${r.removed} 人；下次同步时生效`); await refreshStatus(); return renderFollow(); }
       if (t.closest("#w-cancel")) { T.cand = null; return renderTasks(); }
       if (t.closest("#w-add")) {
+        if (!T.est || T.estFor !== JSON.stringify(candForm())) { toast("费用还在计算，稍等一下"); return updateEstimate(); }
         const mode = document.getElementById("w-mode").value, vEl = document.getElementById("w-value");
         await api("/api/watch", { method: "POST", body: { user_id: T.cand.id, mode, value: vEl ? Number(vEl.value) : null,
           retweets: document.getElementById("w-rt").checked, replies: document.getElementById("w-rp").checked, quotes: document.getElementById("w-qt").checked } });

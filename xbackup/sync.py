@@ -15,6 +15,16 @@ from .xapi import TWEET_PARAMS, CursorRejected, XClient, paged_get
 # first, so a run can write page by page without knowing how many new items will follow,
 # and every later run still sorts above every earlier one. X shows at most 800 bookmarks.
 SEQ_SPAN = 100_000
+SEQ_ROOM = 1_000      # how far stored items move down when a new one belongs between two of them
+
+
+def free_seq(conn, table: str, seq: int, kind: str | None = None) -> None:
+    """A new item goes right below a stored one, but the next stored item may already hold that
+    number (consecutive numbers). Then that item and everything below it move down SEQ_ROOM,
+    keeping their order and leaving room for the new ones."""
+    where, args = ("kind=? AND ", (kind,)) if kind else ("", ())
+    if conn.execute(f"SELECT 1 FROM {table} WHERE {where}seq=?", (*args, seq)).fetchone():
+        conn.execute(f"UPDATE {table} SET seq=seq-? WHERE {where}seq<=?", (SEQ_ROOM, *args, seq))
 UNAVAILABLE_RETRY_DAYS = 7
 
 
@@ -186,6 +196,7 @@ def sync_bookmarks(cli: XClient, conn, cfg) -> dict:
                 else:
                     streak = 0
                     newest = newest or t["id"]
+                    free_seq(conn, "bookmarks", next_seq)
                     plan.append([t["id"], next_seq, not backfill])
                     next_seq -= 1
             done = stop or not nxt

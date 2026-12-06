@@ -55,6 +55,9 @@ _ADDED = [
     ("watch_users", "backfill_progress", "INTEGER NOT NULL DEFAULT 0"),
     # posts the backfill kept (the account's settings); NULL = counted by an older version
     ("watch_users", "backfill_kept", "INTEGER"),
+    # 1 = an older version ended this "last N" short (it counted skipped quotes): shown in the
+    # account list so the user can re-apply it after seeing the cost
+    ("watch_users", "backfill_check", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 
@@ -93,7 +96,23 @@ def _migrate(conn) -> None:
         cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         if col not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+    _init_backfill_kept(conn)
     _unescape_stored_text(conn)
+
+
+def _init_backfill_kept(conn) -> None:
+    """Accounts archived by a version without backfill_kept: count what their backfill kept
+    before any run adds to it, and flag a "last N" that an older version ended short."""
+    rows = conn.execute("SELECT * FROM watch_users WHERE backfill_kept IS NULL").fetchall()
+    if not rows:
+        return
+    from .watch import legacy_kept
+    for w in rows:
+        n = legacy_kept(conn, w)
+        short = (w["backfill_mode"] == "count" and w["backfill_done"] and not w["keep_quotes"]
+                 and n < int(w["backfill_value"] or 0))
+        conn.execute("UPDATE watch_users SET backfill_kept=?, backfill_check=? WHERE user_id=?",
+                     (n, int(bool(short)), w["user_id"]))
 
 
 def _unescape_stored_text(conn) -> None:

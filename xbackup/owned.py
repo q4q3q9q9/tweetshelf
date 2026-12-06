@@ -20,7 +20,7 @@ KINDS = {"like": ("liked_tweets", "owned", "likes"), "mine": ("tweets", "mine", 
 
 def sync_owned(cli: XClient, conn, cfg, kind: str) -> dict:
     from .setup import missing_scopes
-    from .sync import finish_payload
+    from .sync import finish_payload, free_seq
     path, price, job = KINDS[kind]
     if kind == "like" and "like.read" in missing_scopes(cfg):
         raise RuntimeError("同步喜欢需要 like.read 权限：到「连接 X」页重新授权一次")
@@ -62,6 +62,7 @@ def sync_owned(cli: XClient, conn, cfg, kind: str) -> dict:
                             break
                     continue
                 streak = 0
+                free_seq(conn, "owned_items", next_seq, kind)
                 plan.append([t["id"], next_seq, not backfill])
                 next_seq -= 1
             done = stop or not nxt

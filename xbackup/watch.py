@@ -195,7 +195,8 @@ def switch_filters(conn, uid: str, old_key: str | None, new_key: str) -> dict:
             if hi > new_top:
                 _add_coverage(conn, uid, str(lo), str(hi), key=new_key)
     if refetch:
-        conn.execute("UPDATE watch_users SET backfill_done=0, backfill_progress=0, backfill_kept=0 WHERE user_id=?", (uid,))
+        conn.execute("""UPDATE watch_users SET backfill_done=0, backfill_progress=0, backfill_kept=0, backfill_check=0
+                        WHERE user_id=?""", (uid,))
     log.info(kv("watch.filters_switched", user_id=uid, old=old_key, new=new_key, history_refetch=refetch))
     return {"switched": True, "history_refetch": refetch}
 
@@ -218,16 +219,12 @@ def add_watch(conn, user_id: str, mode: str, value: int | None, *, retweets=Fals
         prev = conn.execute("SELECT * FROM watch_users WHERE user_id=?", (user_id,)).fetchone()
         conn.execute(
             """INSERT INTO watch_users(user_id,enabled,include_retweets,include_replies,keep_quotes,
-               added_at,backfill_mode,backfill_value,backfill_done) VALUES(?,1,?,?,?,?,?,?,0)
+               added_at,backfill_mode,backfill_value,backfill_done,backfill_kept) VALUES(?,1,?,?,?,?,?,?,0,0)
                ON CONFLICT(user_id) DO UPDATE SET enabled=1, include_retweets=excluded.include_retweets,
                include_replies=excluded.include_replies, keep_quotes=excluded.keep_quotes,
                backfill_mode=excluded.backfill_mode, backfill_value=excluded.backfill_value,
-               backfill_done=0, backfill_progress=0, backfill_kept=0""",
+               backfill_done=0, backfill_progress=0, backfill_kept=0, backfill_check=0""",
             (user_id, int(retweets), int(replies), int(quotes), now(), mode, value),
-        )
-        conn.execute(
-            "UPDATE watch_users SET backfill_kept=0 WHERE user_id=? AND backfill_kept IS NULL AND backfill_progress=0",
-            (user_id,),
         )
         # Fix the starting point now: everything posted after this moment is fetched by the first
         # sync, however much later it runs. Re-adding an account keeps its existing coverage.
@@ -241,12 +238,10 @@ def add_watch(conn, user_id: str, mode: str, value: int | None, *, retweets=Fals
                 replies=replies, quotes=quotes))
 
 
-def backfill_kept(conn, w, save: bool = False) -> int:
-    """Posts the backfill has kept so far. Versions before backfill_kept counted every post read
-    (filtered quotes too) in backfill_progress; for those the count is taken from what is
-    stored below the account's start point, never more than was read."""
-    if w["backfill_kept"] is not None:
-        return int(w["backfill_kept"])
+def legacy_kept(conn, w) -> int:
+    """Versions before backfill_kept counted every post read (filtered quotes too) in
+    backfill_progress. What their backfill kept is what is stored below the account's start
+    point, never more than was read."""
     read = int(w["backfill_progress"] or 0)
     n = 0
     if read:
@@ -254,7 +249,15 @@ def backfill_kept(conn, w, save: bool = False) -> int:
         n = conn.execute(
             """SELECT COUNT(*) FROM tweets t JOIN tweet_sources s ON s.tweet_id=t.tweet_id AND s.source='user'
                WHERE t.author_id=? AND CAST(t.tweet_id AS INTEGER) < ?""", (w["user_id"], start)).fetchone()[0]
-    n = min(n, read)
+    return min(n, read)
+
+
+def backfill_kept(conn, w, save: bool = False) -> int:
+    """Posts the backfill has kept so far (connect() fills older rows in; this covers a row
+    written by an older version while this one was running)."""
+    if w["backfill_kept"] is not None:
+        return int(w["backfill_kept"])
+    n = legacy_kept(conn, w)
     if save:                                   # outside a transaction (sync_user)
         with tx(conn):
             conn.execute("UPDATE watch_users SET backfill_kept=? WHERE user_id=?", (n, w["user_id"]))
@@ -314,7 +317,7 @@ def set_backfill(conn, uid: str, mode: str, value: int | None) -> None:
     continues below the oldest stored post (e.g. 'all' -> 'all-max' only reads what is older)."""
     with tx(conn):
         cur = conn.execute(
-            "UPDATE watch_users SET backfill_mode=?, backfill_value=?, backfill_done=? WHERE user_id=?",
+            "UPDATE watch_users SET backfill_mode=?, backfill_value=?, backfill_done=?, backfill_check=0 WHERE user_id=?",
             (mode, value if mode in ("count", "months") else None, 1 if mode == "now" else 0, uid))
         if not cur.rowcount:
             raise ValueError("not an archived account")
