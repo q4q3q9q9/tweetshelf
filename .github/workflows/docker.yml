@@ -1,0 +1,73 @@
+# Builds the Docker image for x86-64 (linux/amd64) and ARM64 (linux/arm64) and publishes it to
+# GitHub Container Registry as ghcr.io/<owner>/<repo>.
+#   push to main      -> :latest and :sha-<short>
+#   tag v1.2.3        -> :1.2.3, :1.2 and :latest
+#   pull request      -> build both architectures only (nothing is published)
+# The offline tests run first; nothing is built if they fail. No secrets beyond the built-in
+# GITHUB_TOKEN are needed, and the tests never call the X API.
+name: docker
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Offline tests
+        run: uv run python tests/test_offline.py
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3          # runs the arm64 build steps on the x86 runner
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Image name and tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,format=short,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=ref,event=pr
+          labels: |
+            org.opencontainers.image.title=TweetShelf
+            org.opencontainers.image.description=Self-hosted archiver for your X (Twitter) bookmarks, likes and posts
+      - name: Build (and publish unless this is a pull request)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

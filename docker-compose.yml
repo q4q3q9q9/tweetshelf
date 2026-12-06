@@ -1,10 +1,12 @@
 # Single container. Replace the paths and the LAN IP below with your NAS's.
 # First start: the generated web password is printed once in the container log
 # (docker logs xbackup); change it with: docker exec -it xbackup /app/.venv/bin/xb set-password
+# Image: the ready-made one from GitHub (x86-64 and ARM64; update with `docker compose pull`),
+# or build it yourself from this folder: comment out `image:` and uncomment `build: .`.
 services:
   xbackup:
-    build: .
-    image: xbackup:latest
+    image: ghcr.io/q4q3q9q9/tweetshelf:latest
+    # build: .
     container_name: xbackup
     restart: unless-stopped
     environment:

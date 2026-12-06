@@ -1,6 +1,6 @@
 [project]
 name = "xbackup"
-version = "0.1.0"
+version = "1.0.0"
 description = "TweetShelf: self-hosted archiver for your X (Twitter) bookmarks, likes and posts"
 requires-python = ">=3.12"
 dependencies = [
