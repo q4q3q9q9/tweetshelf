@@ -109,8 +109,11 @@ def _init_backfill_kept(conn) -> None:
     from .watch import legacy_kept
     for w in rows:
         n = legacy_kept(conn, w)
+        want = int(w["backfill_value"] or 0)
+        # the older version stopped once it had *read* N (skipped quotes included); reading fewer
+        # means X had no more posts, so a smaller kept count there is complete, not short
         short = (w["backfill_mode"] == "count" and w["backfill_done"] and not w["keep_quotes"]
-                 and n < int(w["backfill_value"] or 0))
+                 and n < want and int(w["backfill_progress"] or 0) >= want)
         conn.execute("UPDATE watch_users SET backfill_kept=?, backfill_check=? WHERE user_id=?",
                      (n, int(bool(short)), w["user_id"]))
 

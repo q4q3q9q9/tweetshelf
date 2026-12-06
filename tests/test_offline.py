@@ -2014,6 +2014,38 @@ for prefix_, kind_ in (("bookmarks", None), ("likes", "like"), ("mine", "mine"))
           order(c11, sql11) == [str(i) for i in final] and len(set(seqs)) == len(seqs), (order(c11, sql11), seqs))
 setup_mod.missing_scopes = orig_missing
 
+# ---- K12 upgrade counts pages an older version paid for but had not stored yet -------------
+with tx(conn):
+    upsert_user(conn, {"id": "71", "username": "u71", "name": "71"})
+watch.add_watch(conn, "71", "count", 8)
+w12 = conn.execute("SELECT * FROM watch_users WHERE user_id='71'").fetchone()
+start12 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='71'").fetchone()[0])
+ids12 = [start12 - (k + 1) * 1000 for k in range(14)]
+# older version: page of 4 stashed with its progress + coverage, then interrupted before storing
+pid12 = stash_(conn, {"data": [{**tweet(i, "71")} for i in ids12[:4]]}, "user", "71", also=lambda c: (
+    watch._add_coverage(c, "71", str(ids12[3]), str(start12), key=watch._wkey(w12)),
+    c.execute("UPDATE watch_users SET backfill_progress=4, backfill_kept=NULL WHERE user_id='71'")))
+connect(cfg.db_path).close()
+k12 = conn.execute("SELECT backfill_kept FROM watch_users WHERE user_id='71'").fetchone()[0]
+tl12 = QuoteTimeline(ids12, [], "71", page=4)
+sync.finish_payload(tl12, conn, pid12)                 # what the next job's replay does
+watch.sync_user(tl12, conn, cfg, "71")
+n12 = conn.execute("SELECT COUNT(*) FROM tweets WHERE author_id='71'").fetchone()[0]
+check("K12 stashed-but-unstored page counts toward 'last 8': 8 stored, not 12", k12 == 4 and n12 == 8, (k12, n12))
+
+# ---- K13 an older "last N" that ended because X had no more posts is not flagged -----------
+with tx(conn):
+    upsert_user(conn, {"id": "72", "username": "u72", "name": "72"})
+watch.add_watch(conn, "72", "count", 3, quotes=False)
+start13 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='72'").fetchone()[0])
+pid13 = stash_(conn, {"data": [tweet(start13 - 1000, "72")]}, "user", "72")
+sync.finish_payload(tl12, conn, pid13)
+conn.execute("UPDATE watch_users SET backfill_progress=1, backfill_done=1, backfill_kept=NULL WHERE user_id='72'")
+connect(cfg.db_path).close()
+w13 = conn.execute("SELECT * FROM watch_users WHERE user_id='72'").fetchone()
+check("K13 old 'last 3' that read only 1 (timeline ended) is complete, not flagged",
+      w13["backfill_kept"] == 1 and w13["backfill_check"] == 0, dict(w13))
+
 # ---- K4 a budget halt in the paid part still downloads media of posts already stored -------
 from xbackup import jobs as jobs_mod  # noqa: E402
 

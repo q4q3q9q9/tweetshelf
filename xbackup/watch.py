@@ -241,15 +241,22 @@ def add_watch(conn, user_id: str, mode: str, value: int | None, *, retweets=Fals
 def legacy_kept(conn, w) -> int:
     """Versions before backfill_kept counted every post read (filtered quotes too) in
     backfill_progress. What their backfill kept is what is stored below the account's start
-    point, never more than was read."""
+    point -- plus pages it paid for and stashed but had not stored yet (their progress was
+    already counted; replaying them later adds nothing) -- never more than was read."""
+    import json
     read = int(w["backfill_progress"] or 0)
-    n = 0
-    if read:
-        start = int(snowflake_at(datetime.fromisoformat(w["added_at"].replace("Z", "+00:00"))))
-        n = conn.execute(
-            """SELECT COUNT(*) FROM tweets t JOIN tweet_sources s ON s.tweet_id=t.tweet_id AND s.source='user'
-               WHERE t.author_id=? AND CAST(t.tweet_id AS INTEGER) < ?""", (w["user_id"], start)).fetchone()[0]
-    return min(n, read)
+    if not read:
+        return 0
+    uid = w["user_id"]
+    start = int(snowflake_at(datetime.fromisoformat(w["added_at"].replace("Z", "+00:00"))))
+    ids = {r[0] for r in conn.execute(
+        """SELECT t.tweet_id FROM tweets t JOIN tweet_sources s ON s.tweet_id=t.tweet_id AND s.source='user'
+           WHERE t.author_id=? AND CAST(t.tweet_id AS INTEGER) < ?""", (uid, start))}
+    for r in conn.execute("SELECT payload FROM pending_payloads WHERE source='user' AND source_ref=?", (uid,)):
+        data = json.loads(r["payload"]).get("data") or []
+        ids |= {t["id"] for t in (data if isinstance(data, list) else [data])
+                if t.get("id") and int(t["id"]) < start and t.get("author_id") in (uid, None)}
+    return min(len(ids), read)
 
 
 def backfill_kept(conn, w, save: bool = False) -> int:

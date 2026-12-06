@@ -781,14 +781,14 @@
   }
   async function updateEstimate() {
     if (!T.cand) return;
-    const body = candForm(), key = JSON.stringify(body);
+    const body = candForm(), key = JSON.stringify(body), seq = (T.estSeq = (T.estSeq || 0) + 1);
     T.estKey = key; T.est = null;          // the old quote no longer applies: hide it, block "确认添加"
     const el = document.getElementById("w-est"), btn = document.getElementById("w-add");
     if (el) el.textContent = "正在计算费用…";
     if (btn) btn.disabled = true;
     let est = null;
     try { est = await api("/api/watch/estimate", { method: "POST", body }); } catch { est = null; }
-    if (T.estKey !== key) return;          // an answer for an older form state: ignore it
+    if (T.estSeq !== seq) return;          // a newer request was sent since: only the last one counts
     T.est = est; T.estFor = key;
     const el2 = document.getElementById("w-est"), btn2 = document.getElementById("w-add");
     if (el2) el2.textContent = est ? estText(est) : "费用算不出来，请稍后再试";
