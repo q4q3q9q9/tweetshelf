@@ -48,6 +48,8 @@ _ADDED = [
     ("watch_users", "backfill_mode", "TEXT"), ("watch_users", "backfill_value", "INTEGER"),
     ("watch_users", "backfill_done", "INTEGER NOT NULL DEFAULT 0"),
     ("media", "skip_reason", "TEXT"),
+    ("x_folders", "listed_to_end", "INTEGER NOT NULL DEFAULT 0"),
+    ("tweet_x_folders", "fetch_state", "TEXT"),
     ("bookmarks", "origin", "TEXT"),
     ("bookmarks", "pending", "INTEGER NOT NULL DEFAULT 0"),
     ("pending_payloads", "progress", "TEXT"),

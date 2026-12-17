@@ -17,7 +17,7 @@ prices:                      # USD per returned resource; check the X developer 
   post_read: 0.005           # other people's posts (lookup, timelines, quoted posts)
   user_read: 0.010           # user profiles
   mine_read: 0.005           # your own posts via your timeline (conservative; may be billed as owned read $0.001)
-  following_read: 0.010     # following list, per user (unverified; check `xb costs` after the first sync)
+  following_read: 0.001      # your own following list, per user (owned read; observed 2026-11-29)
   media_read: 0.005          # each expanded media object (observed 2026-11-25: 3 runs reconcile exactly)
   bill_includes: true        # expanded users/posts ARE billed (observed); we avoid expanding them
 
@@ -42,8 +42,9 @@ mine:
 folders:
   default_policy: skip       # newly discovered X folders: download | text_only | skip (opt-in)
   unfiled_policy: skip       # media of bookmarks that are in no X folder (only matters when bookmarks.enabled)
-  check_every_days: 1        # X returns only the newest 20 ids per folder; checking less often
-                             # than every ~20 new bookmarks per folder will miss some
+  check_every_days: 1        # reading a folder's list is free; only posts not stored yet cost money
+  confirm_above: 100         # a check that finds more new posts than this fetches none of them until you
+                             # confirm the estimated cost (web page, or `xb folder-fetch`)
 
 media:
   thumb_width: 480

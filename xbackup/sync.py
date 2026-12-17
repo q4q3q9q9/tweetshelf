@@ -265,18 +265,72 @@ def sync_bookmarks(cli: XClient, conn, cfg) -> dict:
         raise
 
 
-def _folder_ids(cli: XClient, uid: str, fid: str) -> list[str]:
-    ids, token = [], None
+def _folder_ids(cli: XClient, uid: str, fid: str, known: set[str] | None = None) -> tuple[list[str], bool]:
+    """Post ids of a folder, newest first, and whether the end of the list was reached. X gives
+    20 per page whatever max_results says. With `known`, stop after a page that holds nothing
+    new: everything below it was read by an earlier check (see sync_folders)."""
+    ids, token, used = [], None, set()
     while True:
         params = {"max_results": 100}
         if token:
             params["pagination_token"] = token
         j = cli.get(f"/2/users/{uid}/bookmarks/folders/{fid}", params, kind="folder",
                     endpoint="bookmarks/folder_posts")
-        ids += [x["id"] for x in j.get("data") or []]
+        page = [x["id"] for x in j.get("data") or []]
+        ids += page
         token = (j.get("meta") or {}).get("next_token")
         if not token:
-            return ids
+            return list(dict.fromkeys(ids)), True
+        if known and page and known.issuperset(page):
+            return list(dict.fromkeys(ids)), False
+        if token in used:            # X repeats a page position: do not loop forever
+            log.warning(kv("folders.repeated_token", folder_id=fid, pages=len(used)))
+            return list(dict.fromkeys(ids)), False
+        used.add(token)
+
+
+def folder_missing(conn, fid: str) -> list[dict]:
+    """Members of a folder whose content is not stored and would be asked from X (not deleted
+    locally, not found unavailable within the last week). `retry`: X did not return it before."""
+    return [dict(r) for r in conn.execute(
+        """SELECT tf.tweet_id, tf.fetch_state, (u.tweet_id IS NOT NULL) AS retry
+           FROM tweet_x_folders tf LEFT JOIN unavailable_tweets u USING(tweet_id)
+           WHERE tf.folder_id=? AND (u.tweet_id IS NULL OR u.checked_at <= datetime('now', ?))
+             AND NOT EXISTS (SELECT 1 FROM tweets t WHERE t.tweet_id=tf.tweet_id AND t.partial=0)
+             AND NOT EXISTS (SELECT 1 FROM ignored_tweets i WHERE i.tweet_id=tf.tweet_id)
+           ORDER BY tf.seen_at DESC, tf.position""", (fid, f"-{UNAVAILABLE_RETRY_DAYS} days"))]
+
+
+def held_posts(conn, fid: str) -> list[str]:
+    """Posts of a folder waiting for the user to accept what fetching them costs."""
+    return [m["tweet_id"] for m in folder_missing(conn, fid) if m["fetch_state"] == "held"]
+
+
+def set_fetch_state(conn, fid: str, ids: list[str], state: str) -> None:
+    conn.executemany("UPDATE tweet_x_folders SET fetch_state=? WHERE folder_id=? AND tweet_id=?",
+                     [(state, fid, i) for i in ids])
+
+
+def set_folder_policy(conn, fid: str, policy: str, *, accept: bool = False) -> None:
+    """accept: the user saw what the known posts of a skipped folder cost and agreed, so the next
+    check fetches them without asking again."""
+    with tx(conn):
+        f = conn.execute("SELECT media_policy FROM x_folders WHERE folder_id=?", (fid,)).fetchone()
+        if f and accept and f["media_policy"] == "skip" and policy != "skip":
+            set_fetch_state(conn, fid, [m["tweet_id"] for m in folder_missing(conn, fid)], "approved")
+        conn.execute("UPDATE x_folders SET media_policy=? WHERE folder_id=?", (policy, fid))
+
+
+def fetch_held(cli: XClient, conn, fid: str) -> dict:
+    """The user accepted the cost of a folder's held posts: fetch them. Marked first, so a run
+    stopped by a budget gate is continued by the next folder check."""
+    f = conn.execute("SELECT * FROM x_folders WHERE folder_id=?", (fid,)).fetchone()
+    if not f or f["media_policy"] == "skip":
+        raise ValueError("unknown or skipped folder")
+    with tx(conn):
+        set_fetch_state(conn, fid, held_posts(conn, fid), "approved")
+        ids = [m["tweet_id"] for m in folder_missing(conn, fid) if m["fetch_state"] == "approved"]
+    return {"folder": f["name"], **hydrate(cli, conn, ids, "bookmark", as_bookmark=True)}
 
 
 def hydrate(cli: XClient, conn, ids: list[str], source: str, *, as_bookmark: bool) -> dict:
@@ -354,8 +408,13 @@ def fetch_folder_list(cli: XClient, conn, cfg) -> list[dict]:
 
 def sync_folders(cli: XClient, conn, cfg, only: list[str] | None = None, do_hydrate: bool = True) -> dict:
     """Mirror X bookmark folders. Membership (ids only) is fetched for every selected folder
-    so media policy can be decided; content is hydrated only for non-skip folders."""
+    so media policy can be decided; content is hydrated only for non-skip folders.
+
+    Reading the lists is free, the posts are not. When a check finds more new posts than
+    folders.confirm_above (all folders together), they are held until the user accepts the
+    estimated cost; posts found by later checks are fetched as usual."""
     job = "folders"
+    allowance = int(cfg["folders"].get("confirm_above") or 100)
     uid = cli.me()
     fetch_folder_list(cli, conn, cfg)
     ts = now()
@@ -364,31 +423,47 @@ def sync_folders(cli: XClient, conn, cfg, only: list[str] | None = None, do_hydr
     for f in rows:
         if only and f["name"] not in only:
             continue
-        # The endpoint returns only the newest 20 ids (newest first, max_results ignored, no
-        # pagination; verified 2026-11-25). So membership is append-only: never delete what
-        # we saw earlier, and warn when none of the 20 were known (older ones may be missed).
-        ids = _folder_ids(cli, uid, f["folder_id"])
-        known = {r[0] for r in conn.execute(
-            "SELECT tweet_id FROM tweet_x_folders WHERE folder_id=?", (f["folder_id"],))}
+        # The list is newest first. Once it has been read to its end, a page without anything new
+        # means the rest is known too. Pasted members (position NULL) prove nothing about the
+        # list around them. Members are never removed, also when they leave the folder on X.
+        known, listed = set(), set()
+        for m in conn.execute("SELECT tweet_id, position FROM tweet_x_folders WHERE folder_id=?", (f["folder_id"],)):
+            known.add(m["tweet_id"])
+            if m["position"] is not None:
+                listed.add(m["tweet_id"])
+        ids, at_end = _folder_ids(cli, uid, f["folder_id"], listed if f["listed_to_end"] else None)
         fresh = [i for i in ids if i not in known]
-        overflow = bool(known) and len(ids) >= 20 and not (set(ids) & known)
         with tx(conn):
             conn.executemany(
-                "INSERT OR IGNORE INTO tweet_x_folders(tweet_id,folder_id,position,seen_at) VALUES(?,?,?,?)",
+                """INSERT INTO tweet_x_folders(tweet_id,folder_id,position,seen_at) VALUES(?,?,?,?)
+                   ON CONFLICT(tweet_id,folder_id) DO UPDATE SET position=excluded.position
+                   WHERE tweet_x_folders.position IS NULL""",
                 [(tid, f["folder_id"], pos, ts) for pos, tid in enumerate(ids)],
             )
             total = conn.execute("SELECT COUNT(*) FROM tweet_x_folders WHERE folder_id=?",
                                  (f["folder_id"],)).fetchone()[0]
-            conn.execute("UPDATE x_folders SET item_count=?, last_synced_at=? WHERE folder_id=?",
-                         (total, ts, f["folder_id"]))
+            conn.execute("UPDATE x_folders SET item_count=?, last_synced_at=?, listed_to_end=MAX(listed_to_end,?) "
+                         "WHERE folder_id=?", (total, ts, int(at_end), f["folder_id"]))
         r = {"policy": f["media_policy"], "returned": len(ids), "new": len(fresh),
-             "known_total": total, "possible_gap": overflow}
+             "known_total": total}
         if do_hydrate and f["media_policy"] != "skip":
             # every member we know of but have no content for: new ids, plus ids recorded while
             # this folder was set to "skip" (hydrate() skips stored/ignored/recently-unavailable)
+            missing = folder_missing(conn, f["folder_id"])
+            # posts X refused before are asked again for free (errors are not billed)
+            undecided = [m["tweet_id"] for m in missing if m["fetch_state"] is None and not m["retry"]]
+            if len(undecided) > allowance:
+                with tx(conn):
+                    set_fetch_state(conn, f["folder_id"], undecided, "held")
+                log.warning(kv("folders.held", folder_id=f["folder_id"], posts=len(undecided), allowance=allowance))
+            else:
+                allowance -= len(undecided)
+            waiting = {m["tweet_id"] for m in folder_missing(conn, f["folder_id"])
+                       if m["fetch_state"] in ("held", "declined")}
             members = [r_[0] for r_ in conn.execute(
                 "SELECT tweet_id FROM tweet_x_folders WHERE folder_id=? ORDER BY seen_at DESC, position",
-                (f["folder_id"],))]
+                (f["folder_id"],)) if r_[0] not in waiting]
+            r["held"] = len(held_posts(conn, f["folder_id"]))
             r.update(hydrate(cli, conn, members, "bookmark", as_bookmark=True))
         report[f["name"]] = r
     _state(conn, job, "ok")
@@ -397,7 +472,7 @@ def sync_folders(cli: XClient, conn, cfg, only: list[str] | None = None, do_hydr
 
 def import_folder(cli: XClient, conn, fid: str, ids: list[str]) -> dict:
     """Add pasted posts to an X folder's known members, then fetch the ones not stored yet
-    (the folder endpoint itself only ever shows the newest 20). Members are written first, so
+    (for posts that are no longer in X's folder list). Members are written first, so
     if a budget gate stops the look-ups halfway, the next folder check fetches the rest."""
     f = conn.execute("SELECT * FROM x_folders WHERE folder_id=?", (fid,)).fetchone()
     if not f:
@@ -407,8 +482,10 @@ def import_folder(cli: XClient, conn, fid: str, ids: list[str]) -> dict:
     ts = now()
     with tx(conn):
         before = conn.execute("SELECT COUNT(*) FROM tweet_x_folders WHERE folder_id=?", (fid,)).fetchone()[0]
-        # position NULL: not seen in the folder listing itself (that gives 0..19 for the newest)
-        conn.executemany("INSERT OR IGNORE INTO tweet_x_folders(tweet_id,folder_id,position,seen_at) VALUES(?,?,NULL,?)",
+        # position NULL: not seen in the folder listing itself 
+        conn.executemany("""INSERT INTO tweet_x_folders(tweet_id,folder_id,position,seen_at,fetch_state)
+                            VALUES(?,?,NULL,?,'approved')
+                            ON CONFLICT(tweet_id,folder_id) DO UPDATE SET fetch_state='approved'""",
                          [(i, fid, ts) for i in ids])
         total = conn.execute("SELECT COUNT(*) FROM tweet_x_folders WHERE folder_id=?", (fid,)).fetchone()[0]
         conn.execute("UPDATE x_folders SET item_count=? WHERE folder_id=?", (total, fid))

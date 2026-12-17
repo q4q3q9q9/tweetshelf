@@ -2354,6 +2354,161 @@ check("K4 media failing too: both errors can be found (halt raised, media error 
       and "cdn down" in json.loads(row4["summary_json"])["media"]["error"], (err4, dict(row4)))
 jobs_mod.sync_bookmarks, jobs_mod.run_media, XClient.balance = orig_sb, orig_rm, orig_bal4
 
+# =========================== folder paging + cost confirmation (2026-12-18) =================
+# X began returning next_token for folders in December 2026: one daily check suddenly saw (and
+# paid for) the whole history of every folder.
+class PagedFolders(FakeCli):
+    """20 ids per page, newest first, a next_token on every page but the last (like X now)."""
+    def __init__(self, folders, legacy=False, loop=False):
+        super().__init__([], folders=folders)
+        self.legacy, self.loop, self.pages_read = legacy, loop, 0
+
+    def get(self, path, params, kind, endpoint=None):
+        if endpoint != "bookmarks/folder_posts":
+            return super().get(path, params, kind, endpoint)
+        self.pages_read += 1
+        assert self.pages_read < 500, "endless paging"
+        ids, at = self.folders[path.rsplit("/", 1)[1]], int(params.get("pagination_token", "0"))
+        more = at + 20 < len(ids) and not self.legacy
+        return {"data": [{"id": i} for i in ids[at:at + 20]],
+                "meta": {"next_token": "0" if self.loop else str(at + 20)} if more else {}}
+
+    def asked(self):
+        return [i for batch in self.lookups for i in batch]
+
+
+fp_db = connect(TMP / "folder-paging.db")
+with tx(fp_db):
+    upsert_user(fp_db, {"id": "1", "username": "a", "name": "A"})
+    fp_db.execute("INSERT INTO x_folders(folder_id,name,media_policy) VALUES('P','P','download')")
+set_meta(fp_db, "my_user_id", "999")
+hist = [str(700000 - i) for i in range(947)]
+
+c_ = PagedFolders({"P": hist}, legacy=True)
+rep = sync.sync_folders(c_, fp_db, cfg)["P"]
+check("FP1 a small check is fetched without asking", len(c_.asked()) == 20 and rep["held"] == 0, rep)
+fp_db.execute("UPDATE x_folders SET listed_to_end=0")        # state written by earlier versions
+
+c_ = PagedFolders({"P": hist})
+rep = sync.sync_folders(c_, fp_db, cfg)["P"]
+check("FP2 the whole history appears: listed, nothing paid, held for the user",
+      c_.asked() == [] and rep["returned"] == 947 and rep["held"] == 927 and c_.pages_read == 48, (rep, c_.pages_read))
+hs = impact.held_summary(cfg, fp_db)
+pv = impact.preview(cfg, fp_db, {"folder_held:P": True})
+check("FP3 the held cost is shown and adds up", hs["posts"] == 927 and abs(hs["usd"] - pv["once_usd"]) < 0.01
+      and abs(pv["once_usd"] - 927 * impact.folder_post_cost(cfg, fp_db)) < 0.01 and pv["costs_money"], (hs, pv))
+
+newer = ["700002", "700001"] + hist
+c_ = PagedFolders({"P": newer})
+rep = sync.sync_folders(c_, fp_db, cfg)["P"]
+check("FP4 next check stops at the first page without anything new, fetches only the new posts",
+      c_.pages_read == 2 and c_.asked() == ["700002", "700001"] and rep["held"] == 927, (c_.pages_read, c_.asked()))
+c_ = PagedFolders({"P": newer})
+sync.sync_folders(c_, fp_db, cfg)
+check("FP5 nothing new: one page, nothing paid", c_.pages_read == 1 and c_.asked() == [], c_.pages_read)
+
+
+class StopsSecond(PagedFolders):
+    def get(self, path, params, kind, endpoint=None):
+        if endpoint == "tweets/lookup" and len(self.lookups) == 1:
+            raise BudgetHalt("simulated stop")
+        return super().get(path, params, kind, endpoint)
+
+
+c_ = StopsSecond({"P": newer})
+try:
+    sync.fetch_held(c_, fp_db, "P")
+    stopped = False
+except BudgetHalt:
+    stopped = True
+c2_ = PagedFolders({"P": newer})
+rep = sync.sync_folders(c2_, fp_db, cfg)["P"]
+check("FP6 accepted posts survive a budget stop: the next check fetches the rest, none twice",
+      stopped and len(c_.asked()) == 100 and len(c2_.asked()) == 827 and not set(c_.asked()) & set(c2_.asked())
+      and rep["held"] == 0, (len(c_.asked()), len(c2_.asked())))
+
+# two folders share one allowance; pasted members do not end a listing early; loops end
+with tx(fp_db):
+    fp_db.execute("INSERT INTO x_folders(folder_id,name,media_policy) VALUES('Q1','Q1','download'),('Q2','Q2','text_only')")
+c_ = PagedFolders({"Q1": [str(800000 - i) for i in range(60)], "Q2": [str(810000 - i) for i in range(60)]})
+rep = sync.sync_folders(c_, fp_db, cfg)
+check("FP7 the limit counts all folders of a check together", len(c_.asked()) == 60 and rep["Q1"]["held"] == 0
+      and rep["Q2"]["held"] == 60, {k: v["held"] for k, v in rep.items()})
+sync.set_fetch_state(fp_db, "Q2", sync.held_posts(fp_db, "Q2"), "declined")
+c_ = PagedFolders({"Q1": [str(800000 - i) for i in range(60)], "Q2": [str(810000 - i) for i in range(60)]})
+rep = sync.sync_folders(c_, fp_db, cfg)
+check("FP8 declined posts are not fetched or offered again", c_.asked() == [] and rep["Q2"]["held"] == 0)
+sync.set_folder_policy(fp_db, "Q2", "skip", accept=True)
+pv = impact.preview(cfg, fp_db, {"folder:Q2": "download"})
+sync.set_folder_policy(fp_db, "Q2", "download", accept=True)
+c_ = PagedFolders({"Q1": [str(800000 - i) for i in range(60)], "Q2": [str(810000 - i) for i in range(60)]})
+sync.sync_folders(c_, fp_db, cfg)
+check("FP9 skip -> download: cost shown, accepted once, then fetched", pv["once_usd"] > 0 and len(c_.asked()) == 60, pv["items"])
+
+q3 = [str(820000 - i) for i in range(50)]
+with tx(fp_db):
+    fp_db.execute("INSERT INTO x_folders(folder_id,name,media_policy,listed_to_end) VALUES('Q3','Q3','download',1)")
+sync.import_folder(PagedFolders({}), fp_db, "Q3", q3[:20])
+c_ = PagedFolders({"Q3": q3})
+sync.sync_folders(c_, fp_db, cfg)
+check("FP10 a page of pasted links does not end the listing early", len(c_.asked()) == 30 and c_.pages_read == 3, c_.pages_read)
+fp_db.execute("UPDATE x_folders SET listed_to_end=0 WHERE folder_id='Q3'")
+c_ = PagedFolders({"Q3": q3}, loop=True)
+sync.sync_folders(c_, fp_db, cfg)
+check("FP11 a repeated page position ends the listing and does not count as the end", c_.pages_read <= 3 and
+      fp_db.execute("SELECT listed_to_end FROM x_folders WHERE folder_id='Q3'").fetchone()[0] == 0, c_.pages_read)
+
+# posts X refused are asked again after a week, for free: they neither wait nor use the allowance
+with tx(fp_db):
+    fp_db.execute("INSERT INTO x_folders(folder_id,name,media_policy) VALUES('Q4','Q4','download')")
+    for i in range(150):
+        fp_db.execute("INSERT INTO tweet_x_folders(tweet_id,folder_id,position,seen_at) VALUES(?,'Q4',?,'x')", (str(830000 + i), i))
+        fp_db.execute("INSERT INTO unavailable_tweets(tweet_id,reason,checked_at) VALUES(?,'Not Found','2026-01-01 00:00:00')", (str(830000 + i),))
+c_ = PagedFolders({"Q4": []})
+rep = sync.sync_folders(c_, fp_db, cfg)
+check("FP12 unavailable posts are retried without asking", len(c_.asked()) == 150 and rep["Q4"]["held"] == 0, rep["Q4"])
+
+# every manual run has a preview
+with tx(fp_db):
+    upsert_user(fp_db, {"id": "71", "username": "w71", "name": "W", "public_metrics": {"tweet_count": 90000},
+                        "created_at": "2020-01-01T00:00:00.000Z"})
+    old_ = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
+    fp_db.execute("INSERT INTO watch_users(user_id,added_at,backfill_mode,backfill_done) VALUES('71',?,'now',1)", (old_,))
+    fp_db.execute("INSERT INTO sync_state(job_key,last_run_at) VALUES('user:71',?)",
+                  ((datetime.now(timezone.utc) - timedelta(days=2)).isoformat(),))
+    for i in range(30):
+        tid_, at_x = str(900000 + i), (datetime.now(timezone.utc) - timedelta(days=i, hours=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        fp_db.execute("INSERT INTO tweets(tweet_id,author_id,text,created_at,raw_json,first_seen_at) VALUES(?,'71','x',?,'{}','x')", (tid_, at_x))
+        fp_db.execute("INSERT INTO tweet_sources(tweet_id,source,first_seen_at) VALUES(?,'user','x')", (tid_,))
+pv = impact.preview(cfg, fp_db, {"action:users": True})
+check("FP13 accounts: estimated from what they really posted lately (1/day), not the all-time average",
+      "约有 2 条" in pv["items"][0]["detail"], pv["items"])
+pf, pd = (impact.preview(cfg, fp_db, {k: True}) for k in ("action:folders", "action:daily"))
+check("FP14 'run everything' = due parts, all as one-off cost", pd["daily_usd"] == 0 and pf["once_usd"] > 0
+      and pd["once_usd"] >= pv["once_usd"] and impact.preview(cfg, fp_db, {"action:user:71": True})["once_usd"] == pv["once_usd"], (pf, pd))
+pm = impact.preview(cfg, fp_db, {"action:manual": "900000 990001"})
+check("FP15 pasting links: only posts not stored cost", abs(pm["once_usd"] - impact.folder_post_cost(cfg, fp_db)) < 0.001, pm["items"])
+
+# web: the page must have shown the current number
+with tx(conn):
+    conn.execute("INSERT INTO x_folders(folder_id,name,media_policy) VALUES('WH','WH','download')")
+    for i in range(3):
+        conn.execute("""INSERT INTO tweet_x_folders(tweet_id,folder_id,position,seen_at,fetch_state)
+                        VALUES(?,'WH',?,'x','held')""", (str(840000 + i), i))
+rows_ = {f["folder_id"]: f for f in lan.get("/api/folders").json()["folders"]}
+check("FP16 web: held posts and their cost are listed", rows_["WH"]["held"]["posts"] == 3 and rows_["WH"]["held"]["usd"] > 0)
+started = []
+orig_bg = jobs.run_in_background
+jobs.run_in_background = lambda cfg_, name, **kw: started.append((name, kw))
+codes = [lan.post("/api/folders/WH/held", json=b).status_code for b in
+         ({"action": "fetch", "posts": 2}, {"action": "x", "posts": 3}, {"action": "fetch", "posts": 3})]
+jobs.run_in_background = orig_bg
+check("FP17 web: more posts than shown -> 409; otherwise the fetch starts", codes == [409, 400, 200]
+      and started == [("folder-fetch", {"folder_id": "WH"})], (codes, started))
+check("FP18 web: declining", lan.post("/api/folders/WH/held", json={"action": "decline", "posts": 3}).json() == {"declined": 3}
+      and "held" in lan.get("/api/status").json() and lan.post("/api/folders/WH/held", json={"action": "fetch", "posts": 3}).status_code == 404)
+fp_db.close()
+
 print()
 failed = [n for n, ok in results if not ok]
 print(f"{len(results) - len(failed)}/{len(results)} passed")

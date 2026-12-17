@@ -12,7 +12,7 @@ from .db import connect, get_meta, set_meta
 from .jobs import JobBusy, exclusive, job, run as run_job
 from .log import kv, log, setup as setup_logging
 from .media import run_media
-from .sync import sync_bookmarks, sync_folders
+from .sync import held_posts, set_folder_policy, sync_bookmarks, sync_folders
 from .watch import add_watch, estimate, resolve_target, sync_all_users, sync_user
 from .xapi import BudgetHalt, XApiError, XClient
 
@@ -56,12 +56,33 @@ def cmd_costs(cfg, conn, args):
 def cmd_folders(cfg, conn, args):
     for r in conn.execute("SELECT * FROM x_folders ORDER BY name"):
         flag = " (removed)" if r["removed_at"] else ""
-        print(f"{r['name']:<16} {r['media_policy']:<10} known={r['item_count']} id={r['folder_id']}{flag}")
+        print(f"{r['name']:<16} {r['media_policy']:<10} known={r['item_count']} "
+              f"waiting={len(held_posts(conn, r['folder_id']))} id={r['folder_id']}{flag}")
 
 
 def cmd_folder_policy(cfg, conn, args):
-    cur = conn.execute("UPDATE x_folders SET media_policy=? WHERE name=?", (args.policy, args.name))
-    print("updated" if cur.rowcount else f"no folder named {args.name!r}; run `xb sync folders` first")
+    rows = conn.execute("SELECT folder_id FROM x_folders WHERE name=?", (args.name,)).fetchall()
+    for r in rows:
+        set_folder_policy(conn, r["folder_id"], args.policy)
+    print("updated" if rows else f"no folder named {args.name!r}; run `xb sync folders` first")
+
+
+def cmd_folder_fetch(cfg, conn, args):
+    """Posts a folder check held back because there were many: show the cost, then fetch them."""
+    from .impact import held_summary
+    held = held_summary(cfg, conn)["folders"]
+    rows = [r for r in conn.execute("SELECT * FROM x_folders WHERE removed_at IS NULL ORDER BY name")
+            if r["folder_id"] in held and (not args.name or r["name"] == args.name)]
+    if not rows:
+        print("nothing is waiting for confirmation")
+        return
+    for r in rows:
+        h = held[r["folder_id"]]
+        print(f"{r['name']}: {h['posts']} posts, about ${h['usd']}")
+        if not args.yes and input("Fetch them? [y/N] ").strip().lower() != "y":
+            continue
+        print(json.dumps(run_job(cfg, "folder-fetch", conn, folder_id=r["folder_id"]),
+                         ensure_ascii=False, indent=2, default=str))
 
 
 def cmd_sync(cfg, conn, args):
@@ -200,6 +221,9 @@ def main(argv=None):
     fp = sub.add_parser("folder-policy")
     fp.add_argument("name")
     fp.add_argument("policy", choices=["download", "text_only", "skip"])
+    ff = sub.add_parser("folder-fetch", help="fetch folder posts that wait for your OK (shows the cost first)")
+    ff.add_argument("name", nargs="?", help="folder name (default: every folder with waiting posts)")
+    ff.add_argument("-y", "--yes", action="store_true")
     sp = sub.add_parser("sync")
     sp.add_argument("what", choices=["bookmarks", "folders", "users", "likes", "mine", "likes-fill"])
     sp.add_argument("--limit", type=int, default=0, help="at most this many posts (likes-fill only)")
@@ -239,7 +263,7 @@ def main(argv=None):
     conn = connect(cfg.db_path)
     settings.apply(cfg, conn)
     handler = {"status": cmd_status, "costs": cmd_costs, "folders": cmd_folders,
-               "folder-policy": cmd_folder_policy, "sync": cmd_sync, "watch": cmd_watch,
+               "folder-policy": cmd_folder_policy, "folder-fetch": cmd_folder_fetch, "sync": cmd_sync, "watch": cmd_watch,
                "media": cmd_media, "daily": cmd_daily, "resume": cmd_resume,
                "web": cmd_web, "set-password": cmd_set_password, "vacuum": cmd_vacuum,
                "import-archive": cmd_import_archive}[args.cmd]

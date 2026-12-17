@@ -12,12 +12,13 @@ from . import settings
 from .db import connect, get_meta, now, set_meta
 from .log import kv, log
 from .media import run_media
-from .sync import import_folder, replay_pending, sync_bookmarks, sync_folders
+from .sync import fetch_held, import_folder, replay_pending, sync_bookmarks, sync_folders
 from .watch import sync_all_users, sync_user
 from .xapi import BudgetHalt, XClient
 
 # paid jobs whose stored posts get their media downloaded right after (CDN: no API cost)
-MEDIA_AFTER = ("daily", "bookmarks", "folders", "users", "user", "folder-import", "likes", "mine", "likes-fill")
+MEDIA_AFTER = ("daily", "bookmarks", "folders", "users", "user", "folder-import", "folder-fetch",
+               "likes", "mine", "likes-fill")
 
 class JobBusy(RuntimeError):
     """Another job holds the lock; nothing was started."""
@@ -181,7 +182,7 @@ def folders_due(cfg, conn) -> bool:
 
 
 def run(cfg, name: str, conn=None, *, _slot: int | None = None, **kw) -> dict:
-    """name: daily | bookmarks | folders | users | user | folder-import | following | media |
+    """name: daily | bookmarks | folders | users | user | folder-import | folder-fetch | following | media |
     likes | mine | likes-fill | import (file=, likes=, mine=, fill=, fill_limit=).
     Raises JobBusy if busy.
     _slot: a slot already taken with acquire() (run_in_background); released at the end."""
@@ -282,6 +283,9 @@ def _paid(cfg, conn, name: str, out: dict, kw: dict) -> None:
         if name == "folder-import":
             CURRENT["step"] = "folders"
             s["folder_import"] = import_folder(cli, conn, kw["folder_id"], kw["ids"])
+        if name == "folder-fetch":
+            CURRENT["step"] = "folders"
+            s["folder_fetch"] = fetch_held(cli, conn, kw["folder_id"])
         if name == "likes" or (name == "daily" and cfg["likes"].get("enabled")):
             from .owned import sync_owned
             CURRENT["step"] = "likes"

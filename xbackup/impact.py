@@ -49,6 +49,83 @@ def _new_bookmarks_per_day(conn) -> float:
     return n / window
 
 
+def folder_post_cost(cfg, conn) -> float:
+    """Looking up one bookmarked post: the post, its media, and its author when not stored yet."""
+    from .archive import UNKNOWN_AUTHOR_SHARE
+    p = cfg["prices"]
+    return (p["post_read"] + _avg_media(conn, "t.tweet_id IN (SELECT tweet_id FROM bookmarks)") * p.get("media_read", 0)
+            + UNKNOWN_AUTHOR_SHARE * p["user_read"])
+
+
+def held_summary(cfg, conn) -> dict:
+    """Folder posts waiting for the user's OK: {folders: {id: {posts, usd}}, posts, usd}."""
+    from .sync import held_posts
+    per, out = None, {}
+    for (fid,) in conn.execute("""SELECT DISTINCT tf.folder_id FROM tweet_x_folders tf JOIN x_folders f USING(folder_id)
+                                  WHERE tf.fetch_state='held' AND f.removed_at IS NULL AND f.media_policy<>'skip'"""):
+        n = len(held_posts(conn, fid))
+        if n:
+            per = folder_post_cost(cfg, conn) if per is None else per
+            out[fid] = {"posts": n, "usd": round(n * per, 2)}
+    return {"folders": out, "posts": sum(v["posts"] for v in out.values()),
+            "usd": round(sum(v["usd"] for v in out.values()), 2)}
+
+
+def _days_since(ts: str | None) -> float:
+    if not ts:
+        return 0.0
+    return max(0.0, (datetime.now(timezone.utc) - datetime.fromisoformat(ts.replace("Z", "+00:00"))).total_seconds() / 86400)
+
+
+def _watched_posts_per_day(conn, w) -> float:
+    """How much a watched account really added lately; its all-time average while it is new here."""
+    days = min(30.0, _days_since(w["added_at"]))
+    if days < MIN_HISTORY_DAYS:
+        return _user_posts_per_day(conn, w["user_id"])
+    n = conn.execute("""SELECT COUNT(*) FROM tweets t JOIN tweet_sources s ON s.tweet_id=t.tweet_id AND s.source='user'
+                        WHERE t.author_id=? AND t.created_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)""",
+                     (w["user_id"], f"-{days:.2f} days")).fetchone()[0]
+    return n / days
+
+
+def _last_cost(conn, job: str) -> str:
+    r = conn.execute("SELECT est_cost_usd FROM job_runs WHERE job_key=? AND status='ok' ORDER BY id DESC LIMIT 1",
+                     (job,)).fetchone()
+    return f"；上一次花了约 ${r[0]:.3f}" if r and r[0] is not None else ""
+
+
+def _run_folders(cfg, conn, add) -> None:
+    from .sync import folder_missing
+    rows = conn.execute("SELECT * FROM x_folders WHERE removed_at IS NULL").fetchall()
+    active = [f for f in rows if f["media_policy"] != "skip"]
+    if rows and not active:
+        add("检查文件夹", detail="所有文件夹都设为「跳过」：只读清单，不花钱")
+        return
+    per, limit = folder_post_cost(cfg, conn), int(cfg["folders"].get("confirm_above") or 100)
+    ok = sum(m["fetch_state"] == "approved" and not m["retry"] for f in active for m in folder_missing(conn, f["folder_id"]))
+    add("检查文件夹", once=(ok + limit) * per,
+        detail=(f"这是上限。读清单免费；新收藏的推文每条约 ${per:.3f}（含媒体和作者）。"
+                f"新推文超过 {limit} 条的部分不会抓，先停下来显示费用、等你确认"
+                + (f"；另有 {ok} 条你已经确认过、还没抓完" if ok else "") + _last_cost(conn, "folders")))
+
+
+def _run_users(cfg, conn, add, unit: float, uid: str | None = None) -> None:
+    from .watch import backfill_change
+    rows = conn.execute("""SELECT w.*, u.username, s.last_run_at FROM watch_users w JOIN users u USING(user_id)
+                           LEFT JOIN sync_state s ON s.job_key='user:'||w.user_id
+                           WHERE """ + ("w.user_id=?" if uid else "w.enabled=1"), (uid,) if uid else ()).fetchall()
+    n = sum(_days_since(w["last_run_at"] or w["added_at"]) * _watched_posts_per_day(conn, w) for w in rows)
+    add(f"抓 @{rows[0]['username']} 的新推文" if uid and rows else f"抓 {len(rows)} 个推主的新推文", once=n * unit,
+        detail=f"按最近 30 天的实际数量，上次抓取到现在约有 {n:.0f} 条新推文，每条约 ${unit:.3f}（含媒体）")
+    for w in rows:
+        if w["backfill_mode"] in (None, "now") or w["backfill_done"]:
+            continue
+        ch = backfill_change(cfg, conn, w["user_id"], w["backfill_mode"], w["backfill_value"])
+        if ch["max_posts"]:
+            add(f"@{w['username']} 继续回溯「{_mode_label(w['backfill_mode'], w['backfill_value'])}」", once=ch["max_usd"],
+                detail=f"还没回溯完，最多再读 {ch['max_posts']} 条（按上限估算）")
+
+
 def _bookmark_items_per_run(new: float, page: int, stop_after: int) -> int:
     """Pages grow 1x,2x,4x... until we've seen all new ones plus `stop_after` known ones."""
     need, got, size = new + stop_after, 0, page
@@ -84,7 +161,9 @@ def folder_import_counts(conn, fid: str, ids: list[str]) -> dict:
 
 def preview(cfg, conn, changes: dict) -> dict:
     """changes: settings keys -> new value, plus
-         'folder:<id>' -> new media policy, 'watch:<uid>:<flag>' -> bool"""
+         'folder:<id>' -> new media policy, 'watch:<uid>:<flag>' -> bool,
+         'folder_held:<id>' (fetch what waits for an OK), 'action:<job>' / 'action:user:<uid>'
+         (a run started by hand), 'action:manual' -> pasted text"""
     items = []
     cur = S.current(cfg)
     unit = _unit(cfg, conn)
@@ -99,8 +178,8 @@ def preview(cfg, conn, changes: dict) -> dict:
             n = conn.execute("SELECT COUNT(*) FROM following").fetchone()[0]
             per = p.get("following_read", p["user_read"])
             add("同步关注列表", once=(n or 0) * per,
-                detail=(f"上次同步有 {n} 人；每人约 ${per:.3f}（这个单价还没实测，同步后可在「费用与日志」对账）" if n else
-                        f"还不知道你关注了多少人；每人约 ${per:.3f}（未实测）。比如关注 500 人约 ${500 * per:.2f}"))
+                detail=(f"上次同步有 {n} 人；每人约 ${per:.3f}" if n else
+                        f"还不知道你关注了多少人；每人约 ${per:.3f}。比如关注 500 人约 ${500 * per:.2f}"))
             continue
         if key.startswith("watch_add:"):
             from .watch import estimate
@@ -114,6 +193,42 @@ def preview(cfg, conn, changes: dict) -> dict:
             add(f"开始抓取 @{u['username']}", once=est["max_usd"], daily=ppd * unit["post"],
                 detail=f"回溯最多 {est['max_posts']} 条；之后按 TA 平均约 {ppd:.1f} 条/天估算（不含转推和回复）"
                        + (f"。{est['note']}" if est.get("note") else ""))
+            continue
+        if key == "action:daily":
+            from .jobs import folders_due
+            parts = {}
+            if cur["bookmarks.enabled"]:
+                parts["action:bookmarks"] = True
+            if folders_due(cfg, conn):
+                parts["action:folders"] = True
+            parts["action:users"] = True
+            parts.update({f"action:{k}": True for k in ("likes", "mine") if cur[f"{k}.enabled"]})
+            for i in preview(cfg, conn, parts)["items"]:       # one run: a day's share is paid once
+                items.append({**i, "once_usd": round(i["once_usd"] + i["daily_usd"], 3), "daily_usd": 0.0})
+            continue
+        if key == "action:folders":
+            _run_folders(cfg, conn, add)
+            continue
+        if key == "action:users" or key.startswith("action:user:"):
+            _run_users(cfg, conn, add, unit["post"], key.split(":", 2)[2] if key != "action:users" else None)
+            continue
+        if key == "action:manual":
+            from .manual import parse_ids
+            ids = parse_ids(str(new or ""))
+            n = folder_import_counts(conn, "", ids)
+            n = n["fetch"] + n["ignored"]          # saving by hand brings locally deleted posts back
+            per = folder_post_cost(cfg, conn)
+            add("保存推文", once=n * per, detail=f"识别到 {len(ids)} 条，其中 {n} 条本地没有，要向 X 查询，每条约 ${per:.3f}（含媒体和作者）")
+            continue
+        if key.startswith("folder_held:"):
+            from .sync import held_posts
+            fid = key.split(":", 1)[1]
+            f = conn.execute("SELECT * FROM x_folders WHERE folder_id=?", (fid,)).fetchone()
+            n = len(held_posts(conn, fid)) if f else 0
+            if n:
+                per = folder_post_cost(cfg, conn)
+                add(f"抓取「{f['name']}」里等待确认的 {n} 条推文", once=n * per,
+                    detail=f"每条约 ${per:.3f}（含媒体和作者）。已删除或看不到的推文不收费，实际通常会少一些")
             continue
         if key == "action:likes-fill":
             n = conn.execute("""SELECT COUNT(*) FROM owned_items o JOIN tweets t USING(tweet_id)
@@ -152,15 +267,15 @@ def preview(cfg, conn, changes: dict) -> dict:
                 continue
             ids = parse_ids(str(new or ""))
             st = folder_import_counts(conn, fid, ids)
-            per = p["post_read"] + unit["avg_media_bookmark"] * p.get("media_read", 0)
+            per = folder_post_cost(cfg, conn)
             bits = [f"识别到 {len(ids)} 条"]
             if st["stored"]:
                 bits.append(f"{st['stored']} 条本地已有（不花钱，只记为这个文件夹的成员）")
             if st["ignored"]:
                 bits.append(f"{st['ignored']} 条你在本地删除过，跳过")
             if st["fetch"]:
-                bits.append(f"{st['fetch']} 条要向 X 查询，每条约 ${per:.3f}（含平均 {unit['avg_media_bookmark']:.1f} 个媒体）；"
-                            "没存过的作者和被引用推文另算")
+                bits.append(f"{st['fetch']} 条要向 X 查询，每条约 ${per:.3f}（含平均 {unit['avg_media_bookmark']:.1f} 个媒体和作者资料）；"
+                            "被引用的推文另算")
             add(f"导入到文件夹「{f['name']}」", once=st["fetch"] * per, detail="；".join(bits) +
                 ("。媒体按这个文件夹的设置：" + {"download": "下载图片和视频", "text_only": "只存文字"}.get(f["media_policy"], "")))
             continue
@@ -198,14 +313,19 @@ def preview(cfg, conn, changes: dict) -> dict:
             f = conn.execute("SELECT * FROM x_folders WHERE folder_id=?", (fid,)).fetchone()
             if not f or f["media_policy"] == new:
                 continue
-            missing = conn.execute("""SELECT COUNT(*) FROM tweet_x_folders tf WHERE tf.folder_id=? AND
-                                      tf.tweet_id NOT IN (SELECT tweet_id FROM tweets)""", (fid,)).fetchone()[0]
+            from .sync import folder_missing
+            missing = sum(not m["retry"] for m in folder_missing(conn, fid))
+            limit = int(cfg["folders"].get("confirm_above") or 100)
+            per = folder_post_cost(cfg, conn)
             media = conn.execute("""SELECT COUNT(*), COALESCE(SUM(m.bytes),0) FROM tweet_x_folders tf
                                     JOIN tweet_media tm USING(tweet_id) JOIN media m USING(media_key)
                                     WHERE tf.folder_id=? AND m.download_status='skipped'""", (fid,)).fetchone()
             if new != "skip" and f["media_policy"] == "skip" and missing:
-                add(f"文件夹「{f['name']}」开始补拉内容", once=missing * unit["post"],
-                    detail=f"有 {missing} 条已知但还没存的推文，下次检查文件夹时按 ID 补拉（每条约 ${unit['post']:.3f}，含媒体）")
+                add(f"文件夹「{f['name']}」开始补拉内容", once=missing * per,
+                    detail=f"有 {missing} 条已知但还没存的推文，下次检查文件夹时按 ID 补拉（每条约 ${per:.3f}，含媒体和作者）")
+            if new != "skip" and f["media_policy"] == "skip" and not f["listed_to_end"]:
+                add(f"文件夹「{f['name']}」的完整清单还没读过",
+                    detail=f"下次检查时先免费读清单；还没存的推文超过 {limit} 条会停下来显示费用，等你确认后才抓")
             if new == "download" and media[0]:
                 add(f"文件夹「{f['name']}」下载媒体", detail=f"{media[0]} 个之前没下载的图片/视频会补下（从图片服务器下载，不花 API 钱）")
             if new != "download":
@@ -320,7 +440,10 @@ def preview(cfg, conn, changes: dict) -> dict:
                 detail=(f"之前跳过的视频里有 {r[0]} 个会在下次同步时补下，约占 {r[1] / 1048576:.0f} MB 硬盘；不花 API 钱" if r[0]
                         else "只影响以后的视频，不花 API 钱"))
         elif key == "folders.check_every_days":
-            add("文件夹检查间隔", detail="实测文件夹接口不扣费；间隔太长会漏掉归类（每个文件夹只能看到最新 20 条）")
+            add("文件夹检查间隔", detail="读文件夹清单不扣费；新推文的花费和检查间隔无关")
+        elif key == "folders.confirm_above":
+            add("文件夹费用确认线", detail=f"一次检查发现超过 {new} 条新推文时先不抓，按每条约 ${folder_post_cost(cfg, conn):.3f} "
+                                          f"显示费用、等你确认；不超过时自动抓（最多约 ${new * folder_post_cost(cfg, conn):.2f}）")
         elif key == "folders.unfiled_policy":
             add("未分类书签的媒体", detail="只影响要不要从图片服务器下载，不花 API 钱")
         elif key == "schedule.enabled" and not new:

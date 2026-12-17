@@ -21,6 +21,7 @@ from . import impact, jobs, manual, oauth, profile, settings, sidebar
 from . import setup as xsetup
 from .db import connect, get_meta, now, set_meta, tx
 from .log import kv, log, setup as setup_logging
+from .sync import held_posts, set_fetch_state, set_folder_policy
 from .watch import (add_watch, ensure_start, estimate, filters_key, reaches_account_start, resolve_target,
                     set_backfill)
 from .xapi import XClient, spending
@@ -601,15 +602,38 @@ def create_app(cfg) -> FastAPI:
                  WHERE tf.folder_id=f.folder_id) AS stored FROM x_folders f
                WHERE f.removed_at IS NULL ORDER BY f.name""").fetchall()
         st = conn.execute("SELECT last_run_at FROM sync_state WHERE job_key='folders'").fetchone()
-        return {"folders": [_row(r) for r in rows], "last_check": st["last_run_at"] if st else None}
+        held = impact.held_summary(cfg, conn)["folders"]
+        return {"folders": [{**_row(r), "held": held.get(r["folder_id"])} for r in rows], "last_check": st["last_run_at"] if st else None}
 
     @app.put("/api/folders/{fid}")
     def folder_policy(fid: str, body: dict = Body(...)):
         pol = body.get("media_policy")
         if pol not in settings.POLICY:
             raise HTTPException(400, "bad policy")
-        db().execute("UPDATE x_folders SET media_policy=? WHERE folder_id=?", (pol, fid))
+        set_folder_policy(db(), fid, pol, accept=True)     # the page showed the cost first
         return {"ok": True}
+
+    @app.post("/api/folders/{fid}/held")
+    def folder_held(fid: str, body: dict = Body(...)):
+        """Answer for posts held by a folder check: {action: fetch | decline, posts: the number
+        the page showed}. More posts than shown -> 409, so nothing unseen is paid for."""
+        conn = db()
+        ids = held_posts(conn, fid)
+        if body.get("action") not in ("fetch", "decline"):
+            raise HTTPException(400, "bad action")
+        if not ids:
+            raise HTTPException(404, "没有等待确认的推文")
+        if len(ids) > int(body.get("posts") or 0):
+            raise HTTPException(409, "等待确认的数量变了，请刷新后再看一次费用")
+        if body["action"] == "decline":
+            with tx(conn):
+                set_fetch_state(conn, fid, ids, "declined")
+            return {"declined": len(ids)}
+        try:
+            jobs.run_in_background(cfg, "folder-fetch", folder_id=fid)
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))
+        return {"started": True, "count": len(ids)}
 
     @app.post("/api/folders/{fid}/import")
     def folder_import(fid: str, body: dict = Body(...)):
@@ -666,6 +690,7 @@ def create_app(cfg) -> FastAPI:
             "connected": xsetup.connected(cfg),
             "missing_scopes": sorted(xsetup.missing_scopes(cfg)),
             "sidebar": sidebar.load(conn),
+            "held": impact.held_summary(cfg, conn),
             "configured": (lambda b, f, w: {"bookmarks": b, "folders": f, "accounts": w, "any": bool(b or f or w)})(
                 bool(cfg["bookmarks"].get("enabled")),
                 q("SELECT COUNT(*) FROM x_folders WHERE removed_at IS NULL AND media_policy<>'skip'"),
