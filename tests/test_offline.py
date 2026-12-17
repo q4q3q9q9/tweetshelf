@@ -877,7 +877,6 @@ lan.patch("/api/watch/6", json={"include_replies": True})
 start6 = int(conn.execute("SELECT from_id FROM user_coverage WHERE user_id='6' AND filters='rt0re1q1'").fetchone()[0])
 reply_after_change = start6 + 4096                                   # posted right after the change
 tweet = lambda i, author="6": orig_tweet(i, author)  # noqa: E731
-import time  # noqa: E402
 real_utcnow = watch._utcnow
 watch._utcnow = lambda: real_utcnow() + timedelta(minutes=10)    # the next sync runs 10 minutes later
 watch.sync_user(TimelineCli([reply_after_change]), conn, cfg, "6")

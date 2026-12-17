@@ -17,3 +17,6 @@ xb = "xbackup.cli:main"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.ruff.lint]
+select = ["F", "E9"]      # real mistakes only (undefined / unused names, syntax errors), no style rules
