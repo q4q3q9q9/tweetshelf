@@ -154,13 +154,15 @@ CREATE TABLE IF NOT EXISTS x_folders (
                  CHECK (media_policy IN ('download','text_only','skip')),
   item_count     INTEGER,
   last_synced_at TEXT,
-  removed_at     TEXT                 -- folder no longer exists on X
+  removed_at     TEXT,                -- folder no longer exists on X
+  listed_to_end  INTEGER NOT NULL DEFAULT 0   -- 1 = its whole list was read once; later checks stop early
 );
 CREATE TABLE IF NOT EXISTS tweet_x_folders (
   tweet_id  TEXT NOT NULL,
   folder_id TEXT NOT NULL REFERENCES x_folders(folder_id) ON DELETE CASCADE,
-  position  INTEGER,
+  position  INTEGER,                  -- NULL = pasted by the user, not seen in X's list
   seen_at   TEXT NOT NULL,
+  fetch_state TEXT,                   -- NULL | held (waits for the user) | approved | declined
   PRIMARY KEY (tweet_id, folder_id)
 );
 CREATE INDEX IF NOT EXISTS idx_txf_folder ON tweet_x_folders(folder_id, position);

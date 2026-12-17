@@ -161,7 +161,7 @@
     if (latin) return latin[0].slice(0, 2).toUpperCase();
     return [...name.replace(/\s+/g, "")].slice(0, 2).join("") || "▤";
   };
-  const jobName = n => ({ daily: "每日同步", bookmarks: "书签", folders: "文件夹", users: "推主", user: "单个推主", media: "媒体下载", following: "关注列表", "folder-import": "导入到文件夹", likes: "喜欢", mine: "我的推文", "likes-fill": "补全喜欢", import: "导入数据存档" }[n] || n);
+  const jobName = n => ({ daily: "每日同步", bookmarks: "书签", folders: "文件夹", users: "推主", user: "单个推主", media: "媒体下载", following: "关注列表", "folder-import": "导入到文件夹", "folder-fetch": "抓取待确认书签", likes: "喜欢", mine: "我的推文", "likes-fill": "补全喜欢", import: "导入数据存档" }[n] || n);
   const stepName = n => ({ bookmarks: "书签", folders: "文件夹", accounts: "推主", account: "推主", media: "下载媒体", backup: "备份数据库", following: "关注列表", likes: "喜欢", mine: "我的推文", "likes-fill": "补全喜欢", import: "读取压缩包" }[n] || n);
 
   async function refreshStatus() {
@@ -601,6 +601,8 @@
       ${tokenBanner()}
       ${st.halted ? `<div class="banner">抓取已暂停：${esc(st.halted)} <button class="tool" id="resume">调整上限后恢复抓取</button></div>` : ""}
 
+      ${st.held?.posts ? `<div class="banner">文件夹里有 ${st.held.posts} 条还没存的推文在等你确认，全部抓取约 $${st.held.usd.toFixed(2)}。在下面的「X 书签文件夹」里决定抓不抓。</div>` : ""}
+
       <section class="panel" data-panel="schedule"><h3>运行</h3>
         <p class="help">每天到点自动按顺序跑：书签 → X 文件夹 → 推主 → 下载媒体。也可以手动立刻跑某一项。</p>
         <div class="row">${chk("schedule.enabled", "每天自动同步")}<label class="field" style="grid-template-columns:auto auto;align-items:center;gap:8px"><span>时间</span><input data-key="schedule.daily_time" type="time" value="${esc(cfg["schedule.daily_time"])}"></label>
@@ -646,13 +648,13 @@
       ${importPanel()}
 
       <section class="panel" data-panel="folders"><h3>X 书签文件夹</h3>
-        <p class="help">X 每个文件夹只返回最新 20 条，所以检查间隔要短于「一个文件夹攒满 20 条新书签」的时间，不然会漏掉归类。上次检查：${ago(fo.last_check)}。<br>文件夹里更早的推文 X 接口拿不到：可以在 X 上复制它们的链接，点「导入链接」粘贴进来，按这个文件夹的设置保存。</p>
+        <p class="help">读文件夹清单免费，抓推文内容收费。一次检查里，所有文件夹合计最多自动抓下面设置的条数；放不下的文件夹先不抓，显示预计费用等你确认。上次检查：${ago(fo.last_check)}。<br>第一次会把每个文件夹的清单读到底，X 有频率限制，书签多时要等几十分钟；之后读到没有新内容的一页就停。也可以点「导入链接」粘贴推文链接，按这个文件夹的设置保存。</p>
         <div class="tablewrap"><table><thead><tr><th>文件夹</th><th>媒体</th><th class="num">已知</th><th class="num">已存</th><th>上次检查</th><th></th></tr></thead><tbody>
           ${fo.folders.map(f => `<tr><td>${esc(f.name)}</td><td><select data-fpol="${esc(f.folder_id)}" aria-label="${esc(f.name)} 的下载方式">${pol.map(([v, t]) => `<option value="${v}" ${f.media_policy === v ? "selected" : ""}>${t}</option>`).join("")}</select></td>
             <td class="num">${f.item_count ?? 0}</td><td class="num">${f.stored}</td><td class="muted" style="font-size:12px">${ago(f.last_synced_at)}</td>
-            <td><button class="tool" data-fimport="${esc(f.folder_id)}" ${f.media_policy === "skip" ? `disabled title="先把下载方式改成「下载」或「只存文字」"` : ""}>导入链接</button></td></tr>`).join("") || `<tr><td colspan="6" class="muted">还没有同步，点上面的「只检查文件夹」</td></tr>`}
+            <td><button class="tool" data-fimport="${esc(f.folder_id)}" ${f.media_policy === "skip" ? `disabled title="先把下载方式改成「下载」或「只存文字」"` : ""}>导入链接</button>${f.held ? `<div class="row" style="margin-top:6px"><span class="warn-text" style="font-size:12px">${f.held.posts} 条待确认 · 约 $${f.held.usd.toFixed(2)}</span><button class="tool" data-held="fetch" data-fid="${esc(f.folder_id)}" data-posts="${f.held.posts}" ${running ? "disabled" : ""}>抓取</button><button class="tool" data-held="decline" data-fid="${esc(f.folder_id)}" data-posts="${f.held.posts}">不抓</button></div>` : ""}</td></tr>`).join("") || `<tr><td colspan="6" class="muted">还没有同步，点上面的「只检查文件夹」</td></tr>`}
         </tbody></table></div>
-        <div class="form">${inp("folders.check_every_days", "检查间隔（天）", "number", 'step="0.5" min="0.5"')}${sel("folders.unfiled_policy", "不在任何文件夹的书签", pol)}${sel("folders.default_policy", "新出现的文件夹默认", pol)}</div>
+        <div class="form">${inp("folders.check_every_days", "检查间隔（天）", "number", 'step="0.5" min="0.5"')}${inp("folders.confirm_above", "每次检查最多自动抓多少条新推文", "number", 'step="1" min="1"')}${sel("folders.unfiled_policy", "不在任何文件夹的书签", pol)}${sel("folders.default_policy", "新出现的文件夹默认", pol)}</div>
         <div class="row"><button class="tool primary" data-save="folders">保存</button></div></section>
 
       <section class="panel" data-panel="budget"><h3>费用闸门</h3>
@@ -750,6 +752,9 @@
     try { const s = JSON.parse(js), bits = [];
       if (s.bookmarks) bits.push(`书签 +${s.bookmarks.new}`);
       if (s.folders && typeof s.folders === "object") bits.push(`文件夹 +${Object.values(s.folders).reduce((a, f) => a + (f.new || 0), 0)}`);
+      const held = s.folders && typeof s.folders === "object" ? Object.values(s.folders).reduce((a, f) => a + (f.held || 0), 0) : 0;
+      if (held) bits.push(`${held} 条等你确认费用`);
+      if (s.folder_fetch) bits.push(`「${s.folder_fetch.folder}」新抓 ${s.folder_fetch.fetched || 0} · 拿不到 ${s.folder_fetch.unavailable || 0}`);
       if (s.users) bits.push(`推主 ${Object.keys(s.users).length} 个`);
       if (s.folder_import) bits.push(`导入「${s.folder_import.folder}」${s.folder_import.pasted} 条 · 新抓 ${s.folder_import.fetched || 0} · 拿不到 ${s.folder_import.unavailable || 0}`);
       if (s.likes) bits.push(`喜欢 +${s.likes.new}`);
@@ -824,12 +829,14 @@
 
   // ------------------------------------------------------------------ change preview
   const fmtCost = v => v > 0.0005 ? `+$${v.toFixed(3)}` : v < -0.0005 ? `−$${(-v).toFixed(3)}` : "不花钱";
-  async function confirmChange(changes, title) {
+  // quiet: no dialog when nothing would be charged
+  async function confirmChange(changes, title, quiet = false) {
     let r;
     try { r = await api("/api/preview", { method: "POST", body: { changes } }); }
     catch (err) { toast("无法预估：" + err.message); return false; }
     if (r.invalid?.length) { toast("有填错的项：" + r.invalid.join("、")); return false; }
     if (!r.items.length) { toast("没有改动"); return false; }
+    if (quiet && !r.costs_money) return true;
     return new Promise(resolve => {
       const el = document.createElement("div");
       el.className = "modal"; el.setAttribute("role", "dialog"); el.setAttribute("aria-modal", "true");
@@ -854,7 +861,7 @@
     const el = document.createElement("div");
     el.className = "modal"; el.setAttribute("role", "dialog"); el.setAttribute("aria-modal", "true");
     el.innerHTML = `<div class="box"><h3>导入链接到文件夹「${esc(f.name)}」</h3>
-      <p class="help" style="margin:0">X 的接口只给每个文件夹最新 20 条。更早的推文，请在 X 上打开这个文件夹，逐条复制链接粘贴到这里（一行一个，或用空格隔开）。
+      <p class="help" style="margin:0">把推文链接粘贴到这里（一行一个，或用空格隔开）。
         本地已有的不花钱，只记为这个文件夹的成员；没有的按 ID 向 X 查询，下一步会先显示预计花费。媒体按这个文件夹的设置下载。</p>
       <textarea id="fi-text" rows="8" placeholder="https://x.com/xxx/status/123…" aria-label="推文链接" style="width:100%;border:1px solid var(--line);background:var(--bg);border-radius:8px;padding:8px 10px;resize:vertical;font:13px var(--f-mono)"></textarea>
       <div class="row"><span class="muted" id="fi-count" style="font-size:12px"></span><span style="flex:1"></span><button class="tool" data-fi="0">取消</button><button class="tool primary" data-fi="1">下一步：看预计花费</button></div></div>`;
@@ -1046,7 +1053,15 @@
         catch (err) { toast(err.message); } return; }
       if (t.closest("#likes-fill")) { if (!(await confirmChange({ "action:likes-fill": true }, "补全喜欢"))) return;
         try { await api("/api/jobs/likes-fill", { method: "POST", body: {} }); toast("已开始补全"); await refreshStatus(); } catch (err) { toast(err.message); } return; }
-      const run = t.closest("[data-run]"); if (run) { if (["bookmarks", "likes", "mine"].includes(run.dataset.run) && !(await confirmChange({ ["action:" + run.dataset.run]: true }, jobName(run.dataset.run)))) return; try { await api("/api/jobs/" + run.dataset.run, { method: "POST", body: {} }); toast("已开始：" + jobName(run.dataset.run)); await refreshStatus(); renderTasks(); } catch (err) { toast(err.message); } return; }
+      const hb = t.closest("[data-held]"); if (hb) {
+        const { held: action, fid, posts } = hb.dataset;
+        if (action === "fetch" && !(await confirmChange({ [`folder_held:${fid}`]: true }, "抓取待确认的推文"))) return;
+        if (action === "decline" && hb.dataset.confirm !== "1") { hb.dataset.confirm = "1"; hb.textContent = "确认不抓？再点一次"; return; }
+        try { await api(`/api/folders/${encodeURIComponent(fid)}/held`, { method: "POST", body: { action, posts: Number(posts) } });
+          toast(action === "fetch" ? "已开始抓取" : "好的，这些不会再抓；把文件夹改成「跳过」再改回来可以重新选择"); }
+        catch (err) { toast(err.message); }
+        await refreshStatus(); return renderTasks(); }
+      const run = t.closest("[data-run]"); if (run) { if (run.dataset.run !== "media" && !(await confirmChange({ ["action:" + run.dataset.run]: true }, jobName(run.dataset.run)))) return; try { await api("/api/jobs/" + run.dataset.run, { method: "POST", body: {} }); toast("已开始：" + jobName(run.dataset.run)); await refreshStatus(); renderTasks(); } catch (err) { toast(err.message); } return; }
       const save = t.closest("[data-save]"); if (save) {
         const panel = save.closest("details, .panel"), body = {};
         panel.querySelectorAll("[data-key]:not([type=password])").forEach(el => { body[el.dataset.key] = el.type === "checkbox" ? el.checked : el.type === "number" ? Number(el.value) : el.value; });
@@ -1060,9 +1075,11 @@
       if (t.closest("#m-save")) {
         const ta = document.getElementById("m-text"), btn = t.closest("#m-save");
         if (!ta.value.trim()) return;
+        const text = ta.value;
+        if (!(await confirmChange({ "action:manual": text }, "保存推文", true))) return;
         btn.disabled = true; btn.textContent = "保存中…";
         try {
-          const r = await api("/api/manual", { method: "POST", body: { text: ta.value } });
+          const r = await api("/api/manual", { method: "POST", body: { text } });
           const parts = [];
           const rec = r.recovered || [];
           if (r.fetched.length) parts.push(`新保存 ${r.fetched.length} 条`);
@@ -1155,7 +1172,7 @@
       const wrow = t.closest("tr[data-w]");
       if (wrow && t.closest("[data-wdel]")) { const b = t.closest("[data-wdel]"); if (b.dataset.confirm !== "1") { b.dataset.confirm = "1"; b.textContent = "确认移除"; return; }
         await api("/api/watch/" + wrow.dataset.w, { method: "DELETE" }); toast("已移除（已存的推文保留）"); return renderTasks(); }
-      if (wrow && t.closest("[data-wrun]")) { try { await api("/api/jobs/user", { method: "POST", body: { user_id: wrow.dataset.w } }); toast("开始抓取"); await refreshStatus(); renderTasks(); } catch (err) { toast(err.message); } return; }
+      if (wrow && t.closest("[data-wrun]")) { if (!(await confirmChange({ ["action:user:" + wrow.dataset.w]: true }, "立即抓取"))) return; try { await api("/api/jobs/user", { method: "POST", body: { user_id: wrow.dataset.w } }); toast("开始抓取"); await refreshStatus(); renderTasks(); } catch (err) { toast(err.message); } return; }
     });
     document.addEventListener("change", async e => {
       const t = e.target;
