@@ -318,9 +318,17 @@ def run_in_background(cfg, name: str, **kw) -> None:
         raise
 
 
-def scheduler_tick(cfg, now_dt: datetime | None = None) -> str:
-    """One scheduler check. Returns what happened: off | waiting | done-today | ran | busy | failed."""
-    conn = connect(cfg.db_path)
+# Longest sleep between scheduler checks: a time or on/off change made on the settings page is
+# picked up within this. Before the scheduled time the loop wakes right at it instead.
+SCHEDULER_IDLE_S = 300
+SCHEDULER_BUSY_S = 60            # another job held the slot at the scheduled time: try again soon
+
+
+def scheduler_tick(cfg, now_dt: datetime | None = None, conn=None) -> str:
+    """One scheduler check. Returns what happened: off | waiting | not-connected | done-today |
+    ran | busy | failed. `conn`: a connection the caller keeps open (the loop reuses one)."""
+    own = conn is None
+    conn = conn or connect(cfg.db_path)
     try:
         settings.apply(cfg, conn)
         sch = cfg.raw.get("schedule") or {}
@@ -350,14 +358,47 @@ def scheduler_tick(cfg, now_dt: datetime | None = None) -> str:
             log.error(kv("scheduler.job_failed", error=f"{type(e).__name__}: {e}"[:500]))
             return "failed"
     finally:
-        conn.close()
+        if own:
+            conn.close()
+
+
+def scheduler_wait(cfg, result: str, now_dt: datetime | None = None) -> float:
+    """Seconds until the next check, after a tick that returned `result`."""
+    if result == "busy":
+        return SCHEDULER_BUSY_S
+    if result == "waiting":
+        now_dt = now_dt or datetime.now()
+        try:
+            h, m = map(int, str((cfg.raw.get("schedule") or {}).get("daily_time", "06:00")).split(":"))
+            due = now_dt.replace(hour=h, minute=m, second=0, microsecond=0)
+        except ValueError:
+            return SCHEDULER_IDLE_S
+        # +1 s: land inside the scheduled minute, not a hair before it
+        return min(SCHEDULER_IDLE_S, max(1.0, (due - now_dt).total_seconds() + 1))
+    return SCHEDULER_IDLE_S
 
 
 def scheduler_loop(cfg, stop: threading.Event) -> None:
-    """Runs `daily` once per day at schedule.daily_time (local time of the container/host)."""
+    """Runs `daily` once per day at schedule.daily_time (local time of the container/host).
+    Keeps one database connection; reopens it only after an error."""
     log.info(kv("scheduler.start"))
-    while not stop.wait(30):
-        try:
-            scheduler_tick(cfg)
-        except Exception as e:
-            log.error(kv("scheduler.error", error=str(e)[:300]))
+    conn = None
+    wait = 1.0                     # first check right after start (a run missed while stopped)
+    try:
+        while not stop.wait(wait):
+            try:
+                conn = conn or connect(cfg.db_path)
+                res = scheduler_tick(cfg, conn=conn)
+                wait = scheduler_wait(cfg, res)
+            except Exception as e:
+                log.error(kv("scheduler.error", error=str(e)[:300]))
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                conn = None
+                wait = SCHEDULER_BUSY_S
+    finally:
+        if conn is not None:
+            conn.close()

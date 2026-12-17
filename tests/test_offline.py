@@ -546,6 +546,25 @@ finally:
     jobs.LOCK.release()
 check("R6 busy at the scheduled time -> not marked done, retried next tick",
       res == "busy" and get_meta(conn, "scheduler_last_day") is None, res)
+sconn = connect(cfg.db_path)
+res_w = jobs.scheduler_tick(cfg, datetime.now().replace(hour=0, minute=0), conn=sconn)
+check("R6 tick reuses the caller's connection (left open)",
+      res_w == "waiting" and sconn.execute("SELECT 1").fetchone()[0] == 1, res_w)
+sconn.close()
+_dt = cfg.raw.setdefault("schedule", {}).get("daily_time")
+cfg.raw["schedule"]["daily_time"] = "06:00"
+base = datetime(2026, 1, 1)
+check("R6 waiting: wakes right at the scheduled minute",
+      jobs.scheduler_wait(cfg, "waiting", base.replace(hour=5, minute=58, second=30)) == 91)
+check("R6 waiting far ahead: capped, so setting changes are picked up",
+      jobs.scheduler_wait(cfg, "waiting", base.replace(hour=1)) == jobs.SCHEDULER_IDLE_S)
+check("R6 busy retries sooner; done-today sleeps the idle interval",
+      jobs.scheduler_wait(cfg, "busy") == jobs.SCHEDULER_BUSY_S
+      and jobs.scheduler_wait(cfg, "done-today") == jobs.SCHEDULER_IDLE_S)
+if _dt is None:
+    del cfg.raw["schedule"]["daily_time"]
+else:
+    cfg.raw["schedule"]["daily_time"] = _dt
 for f_ in (cfg.data_dir / "backup").glob("xb-*.db"):
     f_.unlink()
 set_meta(conn, "halted", "simulated stop")
