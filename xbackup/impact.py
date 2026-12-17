@@ -294,7 +294,7 @@ def preview(cfg, conn, changes: dict) -> dict:
             cap = 800 if kind == "like" else 3200          # what X hands out at most (timeline limits)
             first = 0 if done else min(total or cap, cap)
             add(f"同步{what}", once=first * per, daily=daily,
-                detail=((f"之前已经导入过（或从 X 数据导出导入过），以后每天只读新的。" if done else
+                detail=(("之前已经导入过（或从 X 数据导出导入过），以后每天只读新的。" if done else
                          f"第一次读你的全部{what}（X 最多给约 {cap} 条" + (f"，你目前约 {total} 条" if total else "") +
                          f"），每条约 ${per:.3f}（含媒体）。想要更早的，用「导入 X 数据导出」免费导入。") +
                         ("只能读你自己账号的喜欢：X 从 2024 年 6 月起不再公开任何人的喜欢列表。" if kind == "like" else
