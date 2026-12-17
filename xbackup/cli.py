@@ -77,11 +77,11 @@ def cmd_folder_fetch(cfg, conn, args):
         print("nothing is waiting for confirmation")
         return
     for r in rows:
-        h = held[r["folder_id"]]
-        print(f"{r['name']}: {h['posts']} posts, about ${h['usd']}")
+        h, ids = held[r["folder_id"]], held_posts(conn, r["folder_id"])     # fixed before asking
+        print(f"{r['name']}: {len(ids)} posts, about ${h['usd']}")
         if not args.yes and input("Fetch them? [y/N] ").strip().lower() != "y":
             continue
-        print(json.dumps(run_job(cfg, "folder-fetch", conn, folder_id=r["folder_id"]),
+        print(json.dumps(run_job(cfg, "folder-fetch", conn, folder_id=r["folder_id"], ids=ids),
                          ensure_ascii=False, indent=2, default=str))
 
 

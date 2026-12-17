@@ -321,15 +321,16 @@ def set_folder_policy(conn, fid: str, policy: str, *, accept: bool = False) -> N
         conn.execute("UPDATE x_folders SET media_policy=? WHERE folder_id=?", (policy, fid))
 
 
-def fetch_held(cli: XClient, conn, fid: str) -> dict:
-    """The user accepted the cost of a folder's held posts: fetch them. Marked first, so a run
+def fetch_held(cli: XClient, conn, fid: str, ids: list[str]) -> dict:
+    """The user accepted the cost of these held posts (not of any held since). Marked first, so a run
     stopped by a budget gate is continued by the next folder check."""
     f = conn.execute("SELECT * FROM x_folders WHERE folder_id=?", (fid,)).fetchone()
     if not f or f["media_policy"] == "skip":
         raise ValueError("unknown or skipped folder")
     with tx(conn):
-        set_fetch_state(conn, fid, held_posts(conn, fid), "approved")
-        ids = [m["tweet_id"] for m in folder_missing(conn, fid) if m["fetch_state"] == "approved"]
+        accepted = set(ids)
+        ids = [i for i in held_posts(conn, fid) if i in accepted]
+        set_fetch_state(conn, fid, ids, "approved")
     return {"folder": f["name"], **hydrate(cli, conn, ids, "bookmark", as_bookmark=True)}
 
 
@@ -411,8 +412,9 @@ def sync_folders(cli: XClient, conn, cfg, only: list[str] | None = None, do_hydr
     so media policy can be decided; content is hydrated only for non-skip folders.
 
     Reading the lists is free, the posts are not. When a check finds more new posts than
-    folders.confirm_above (all folders together), they are held until the user accepts the
-    estimated cost; posts found by later checks are fetched as usual."""
+    folders.confirm_above (all folders together), the folders that go over it are held until the
+    user accepts the estimated cost. Folders that still fit are fetched, so a few new bookmarks
+    never wait for a big one; one check pays for at most confirm_above new posts unasked."""
     job = "folders"
     allowance = int(cfg["folders"].get("confirm_above") or 100)
     uid = cli.me()
@@ -450,7 +452,8 @@ def sync_folders(cli: XClient, conn, cfg, only: list[str] | None = None, do_hydr
             # every member we know of but have no content for: new ids, plus ids recorded while
             # this folder was set to "skip" (hydrate() skips stored/ignored/recently-unavailable)
             missing = folder_missing(conn, f["folder_id"])
-            # posts X refused before are asked again for free (errors are not billed)
+            # Posts X refused before do not count: asking again is free unless one came back,
+            # which is rare, and hundreds of dead posts would trip the limit every week
             undecided = [m["tweet_id"] for m in missing if m["fetch_state"] is None and not m["retry"]]
             if len(undecided) > allowance:
                 with tx(conn):

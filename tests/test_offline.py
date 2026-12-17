@@ -2417,7 +2417,7 @@ class StopsSecond(PagedFolders):
 
 c_ = StopsSecond({"P": newer})
 try:
-    sync.fetch_held(c_, fp_db, "P")
+    sync.fetch_held(c_, fp_db, "P", sync.held_posts(fp_db, "P"))
     stopped = False
 except BudgetHalt:
     stopped = True
@@ -2504,9 +2504,29 @@ codes = [lan.post("/api/folders/WH/held", json=b).status_code for b in
          ({"action": "fetch", "posts": 2}, {"action": "x", "posts": 3}, {"action": "fetch", "posts": 3})]
 jobs.run_in_background = orig_bg
 check("FP17 web: more posts than shown -> 409; otherwise the fetch starts", codes == [409, 400, 200]
-      and started == [("folder-fetch", {"folder_id": "WH"})], (codes, started))
+      and started == [("folder-fetch", {"folder_id": "WH", "ids": ["840000", "840001", "840002"]})], (codes, started))
 check("FP18 web: declining", lan.post("/api/folders/WH/held", json={"action": "decline", "posts": 3}).json() == {"declined": 3}
       and "held" in lan.get("/api/status").json() and lan.post("/api/folders/WH/held", json={"action": "fetch", "posts": 3}).status_code == 404)
+
+# PR #4 review: only what was confirmed is fetched; a new folder's default policy can cost money
+with tx(fp_db):
+    fp_db.execute("INSERT INTO x_folders(folder_id,name,media_policy) VALUES('Q5','Q5','download')")
+    for i in range(2):
+        fp_db.execute("""INSERT INTO tweet_x_folders(tweet_id,folder_id,position,seen_at,fetch_state)
+                         VALUES(?,'Q5',?,'x','held')""", (str(850000 + i), i))
+c_ = PagedFolders({})
+sync.fetch_held(c_, fp_db, "Q5", ["850000"])
+check("FP19 a post held after the user confirmed is not fetched", c_.asked() == ["850000"]
+      and sync.held_posts(fp_db, "Q5") == ["850001"], c_.asked())
+fp_db.execute("UPDATE x_folders SET media_policy='skip'")
+free_ = impact.preview(cfg, fp_db, {"action:folders": True})["once_usd"]
+pol_ = cfg["folders"]["default_policy"]
+cfg["folders"]["default_policy"] = "download"
+paid_ = impact.preview(cfg, fp_db, {"action:folders": True})["once_usd"]
+cfg["folders"]["default_policy"] = pol_
+check("FP20 all folders skipped: free only when new folders are skipped too", free_ == 0 and paid_ > 0, (free_, paid_))
+check("FP21 a manual save without any link previews as free", not impact.preview(cfg, fp_db, {"action:manual": "hi"})["costs_money"]
+      and impact.preview(cfg, fp_db, {"action:manual": ",123456789,987654321"})["costs_money"])
 fp_db.close()
 
 print()

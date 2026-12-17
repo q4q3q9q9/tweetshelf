@@ -98,14 +98,15 @@ def _run_folders(cfg, conn, add) -> None:
     from .sync import folder_missing
     rows = conn.execute("SELECT * FROM x_folders WHERE removed_at IS NULL").fetchall()
     active = [f for f in rows if f["media_policy"] != "skip"]
-    if rows and not active:
+    # a folder created on X since the last check gets the default policy and may be fetched too
+    if rows and not active and cfg["folders"]["default_policy"] == "skip":
         add("检查文件夹", detail="所有文件夹都设为「跳过」：只读清单，不花钱")
         return
     per, limit = folder_post_cost(cfg, conn), int(cfg["folders"].get("confirm_above") or 100)
     ok = sum(m["fetch_state"] == "approved" and not m["retry"] for f in active for m in folder_missing(conn, f["folder_id"]))
     add("检查文件夹", once=(ok + limit) * per,
         detail=(f"这是上限。读清单免费；新收藏的推文每条约 ${per:.3f}（含媒体和作者）。"
-                f"新推文超过 {limit} 条的部分不会抓，先停下来显示费用、等你确认"
+                f"所有文件夹合计最多自动抓 {limit} 条，放不下的文件夹先不抓，显示费用等你确认"
                 + (f"；另有 {ok} 条你已经确认过、还没抓完" if ok else "") + _last_cost(conn, "folders")))
 
 
@@ -442,8 +443,8 @@ def preview(cfg, conn, changes: dict) -> dict:
         elif key == "folders.check_every_days":
             add("文件夹检查间隔", detail="读文件夹清单不扣费；新推文的花费和检查间隔无关")
         elif key == "folders.confirm_above":
-            add("文件夹费用确认线", detail=f"一次检查发现超过 {new} 条新推文时先不抓，按每条约 ${folder_post_cost(cfg, conn):.3f} "
-                                          f"显示费用、等你确认；不超过时自动抓（最多约 ${new * folder_post_cost(cfg, conn):.2f}）")
+            add("每次检查自动抓的上限", detail=f"所有文件夹合计最多自动抓 {new} 条，每条约 ${folder_post_cost(cfg, conn):.3f} "
+                                          f"，一次最多约 ${new * folder_post_cost(cfg, conn):.2f}；放不下的文件夹先不抓，显示费用等你确认")
         elif key == "folders.unfiled_policy":
             add("未分类书签的媒体", detail="只影响要不要从图片服务器下载，不花 API 钱")
         elif key == "schedule.enabled" and not new:

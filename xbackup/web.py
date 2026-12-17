@@ -630,7 +630,7 @@ def create_app(cfg) -> FastAPI:
                 set_fetch_state(conn, fid, ids, "declined")
             return {"declined": len(ids)}
         try:
-            jobs.run_in_background(cfg, "folder-fetch", folder_id=fid)
+            jobs.run_in_background(cfg, "folder-fetch", folder_id=fid, ids=ids)
         except RuntimeError as e:
             raise HTTPException(409, str(e))
         return {"started": True, "count": len(ids)}

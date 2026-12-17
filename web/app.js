@@ -648,13 +648,13 @@
       ${importPanel()}
 
       <section class="panel" data-panel="folders"><h3>X 书签文件夹</h3>
-        <p class="help">读文件夹清单免费，抓推文内容收费。一次检查发现的新推文超过下面的「确认线」时，会先停下来显示预计费用，等你确认再抓。上次检查：${ago(fo.last_check)}。<br>第一次会把每个文件夹的清单读到底，X 有频率限制，书签多时要等几十分钟；之后读到没有新内容的一页就停。也可以点「导入链接」粘贴推文链接，按这个文件夹的设置保存。</p>
+        <p class="help">读文件夹清单免费，抓推文内容收费。一次检查里，所有文件夹合计最多自动抓下面设置的条数；放不下的文件夹先不抓，显示预计费用等你确认。上次检查：${ago(fo.last_check)}。<br>第一次会把每个文件夹的清单读到底，X 有频率限制，书签多时要等几十分钟；之后读到没有新内容的一页就停。也可以点「导入链接」粘贴推文链接，按这个文件夹的设置保存。</p>
         <div class="tablewrap"><table><thead><tr><th>文件夹</th><th>媒体</th><th class="num">已知</th><th class="num">已存</th><th>上次检查</th><th></th></tr></thead><tbody>
           ${fo.folders.map(f => `<tr><td>${esc(f.name)}</td><td><select data-fpol="${esc(f.folder_id)}" aria-label="${esc(f.name)} 的下载方式">${pol.map(([v, t]) => `<option value="${v}" ${f.media_policy === v ? "selected" : ""}>${t}</option>`).join("")}</select></td>
             <td class="num">${f.item_count ?? 0}</td><td class="num">${f.stored}</td><td class="muted" style="font-size:12px">${ago(f.last_synced_at)}</td>
             <td><button class="tool" data-fimport="${esc(f.folder_id)}" ${f.media_policy === "skip" ? `disabled title="先把下载方式改成「下载」或「只存文字」"` : ""}>导入链接</button>${f.held ? `<div class="row" style="margin-top:6px"><span class="warn-text" style="font-size:12px">${f.held.posts} 条待确认 · 约 $${f.held.usd.toFixed(2)}</span><button class="tool" data-held="fetch" data-fid="${esc(f.folder_id)}" data-posts="${f.held.posts}" ${running ? "disabled" : ""}>抓取</button><button class="tool" data-held="decline" data-fid="${esc(f.folder_id)}" data-posts="${f.held.posts}">不抓</button></div>` : ""}</td></tr>`).join("") || `<tr><td colspan="6" class="muted">还没有同步，点上面的「只检查文件夹」</td></tr>`}
         </tbody></table></div>
-        <div class="form">${inp("folders.check_every_days", "检查间隔（天）", "number", 'step="0.5" min="0.5"')}${inp("folders.confirm_above", "新推文超过多少条先确认费用", "number", 'step="1" min="1"')}${sel("folders.unfiled_policy", "不在任何文件夹的书签", pol)}${sel("folders.default_policy", "新出现的文件夹默认", pol)}</div>
+        <div class="form">${inp("folders.check_every_days", "检查间隔（天）", "number", 'step="0.5" min="0.5"')}${inp("folders.confirm_above", "每次检查最多自动抓多少条新推文", "number", 'step="1" min="1"')}${sel("folders.unfiled_policy", "不在任何文件夹的书签", pol)}${sel("folders.default_policy", "新出现的文件夹默认", pol)}</div>
         <div class="row"><button class="tool primary" data-save="folders">保存</button></div></section>
 
       <section class="panel" data-panel="budget"><h3>费用闸门</h3>
@@ -1075,10 +1075,11 @@
       if (t.closest("#m-save")) {
         const ta = document.getElementById("m-text"), btn = t.closest("#m-save");
         if (!ta.value.trim()) return;
-        if (countIds(ta.value) && !(await confirmChange({ "action:manual": ta.value }, "保存推文", true))) return;
+        const text = ta.value;
+        if (!(await confirmChange({ "action:manual": text }, "保存推文", true))) return;
         btn.disabled = true; btn.textContent = "保存中…";
         try {
-          const r = await api("/api/manual", { method: "POST", body: { text: ta.value } });
+          const r = await api("/api/manual", { method: "POST", body: { text } });
           const parts = [];
           const rec = r.recovered || [];
           if (r.fetched.length) parts.push(`新保存 ${r.fetched.length} 条`);

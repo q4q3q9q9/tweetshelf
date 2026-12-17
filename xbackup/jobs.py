@@ -285,7 +285,7 @@ def _paid(cfg, conn, name: str, out: dict, kw: dict) -> None:
             s["folder_import"] = import_folder(cli, conn, kw["folder_id"], kw["ids"])
         if name == "folder-fetch":
             CURRENT["step"] = "folders"
-            s["folder_fetch"] = fetch_held(cli, conn, kw["folder_id"])
+            s["folder_fetch"] = fetch_held(cli, conn, kw["folder_id"], kw["ids"])
         if name == "likes" or (name == "daily" and cfg["likes"].get("enabled")):
             from .owned import sync_owned
             CURRENT["step"] = "likes"
