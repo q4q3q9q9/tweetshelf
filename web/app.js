@@ -966,7 +966,7 @@
     catch (err) { toast("无法预估：" + err.message); return false; }
     if (r.invalid?.length) { toast("有填错的项：" + r.invalid.join("、")); return false; }
     if (!r.items.length) { toast("没有改动"); return false; }
-    if (quiet && !r.costs_money) return true;
+    if (quiet && !r.costs_money) return r;
     return new Promise(resolve => {
       const el = document.createElement("div");
       el.className = "modal"; el.setAttribute("role", "dialog"); el.setAttribute("aria-modal", "true");
@@ -978,7 +978,7 @@
         <div class="totals"><span>一次性 ${fmtCost(r.once_usd)}</span><span>每天 ${fmtCost(r.daily_usd)}</span><span>约每月 ${fmtCost(r.monthly_usd)}</span></div>
         <p class="muted" style="margin:0;font-size:12px">按本地记录的平均值和你设置的单价估算，实际以 X 扣费为准。</p>
         <div class="row" style="justify-content:flex-end"><button class="tool" data-m="0">取消</button><button class="tool primary" data-m="1">确认${r.costs_money ? "，接受这些花费" : ""}</button></div></div>`;
-      const finish = ok => { el.parentNode && el.parentNode.removeChild(el); resolve(ok); };
+      const finish = ok => { el.parentNode && el.parentNode.removeChild(el); resolve(ok ? r : false); };
       el.addEventListener("click", e => { const b = e.target.closest("[data-m]"); if (b) finish(b.dataset.m === "1"); else if (e.target === el) finish(false); });
       el.addEventListener("keydown", e => { if (e.key === "Escape") finish(false); });
       document.body.append(el); el.querySelector('[data-m="1"]').focus();
@@ -1197,7 +1197,21 @@
           toast(action === "fetch" ? "已开始抓取" : "好的，这些不会再抓；把文件夹改成「跳过」再改回来可以重新选择"); }
         catch (err) { toast(err.message); }
         await refreshStatus(); return renderTasks(); }
-      const run = t.closest("[data-run]"); if (run) { if (run.dataset.run !== "media" && !(await confirmChange({ ["action:" + run.dataset.run]: true }, jobName(run.dataset.run)))) return; try { await api("/api/jobs/" + run.dataset.run, { method: "POST", body: {} }); toast("已开始：" + jobName(run.dataset.run)); await refreshStatus(); renderTasks(); } catch (err) { toast(err.message); } return; }
+      const run = t.closest("[data-run]"); if (run) {
+        const job = run.dataset.run;
+        // the daily run carries the plan the user accepted; if it changed meanwhile, show the new one
+        for (let i = 0; i < 2; i++) {
+          let ok = true;
+          if (job !== "media" && !(ok = await confirmChange({ ["action:" + job]: true }, jobName(job)))) return;
+          try {
+            await api("/api/jobs/" + job, { method: "POST", body: ok.plan ? { parts: ok.plan.daily } : {} });
+            toast("已开始：" + jobName(job)); await refreshStatus(); renderTasks(); return;
+          } catch (err) {
+            if (!String(err.message).startsWith("plan_changed") || i) { toast(err.message.replace(/^plan_changed: /, "")); return; }
+            toast("要同步的内容变了，请看一下新的预估");
+          }
+        }
+        return; }
       const save = t.closest("[data-save]"); if (save) {
         const panel = save.closest("details, .panel"), body = {};
         panel.querySelectorAll("[data-key]:not([type=password])").forEach(el => { body[el.dataset.key] = el.type === "checkbox" ? el.checked : el.type === "number" ? Number(el.value) : el.value; });

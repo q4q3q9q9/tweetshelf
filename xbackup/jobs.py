@@ -270,7 +270,7 @@ def run(cfg, name: str, conn=None, *, _slot: int | None = None, **kw) -> dict:
                 _record_free(conn, "import", started, out)
                 return out
             name = "likes-fill"
-        if name == "daily" and not daily_parts(cfg, conn):
+        if name == "daily" and not (kw["parts"] if kw.get("parts") is not None else daily_parts(cfg, conn)):
             # nothing switched on is due today: no paid request at all (not even finishing a
             # response left from an interrupted run; the next paid run does that, and its
             # preview lists it). Media and the backup still run.
@@ -338,7 +338,7 @@ def _note_media(conn, name: str, media: dict) -> None:
 def _paid(cfg, conn, name: str, out: dict, kw: dict) -> None:
     """The part of a job that calls the X API (one job_runs row)."""
     # a daily run does the parts that are switched on and due; the buttons run one part anyway
-    parts = daily_parts(cfg, conn) if name == "daily" else []
+    parts = (list(kw["parts"]) if kw.get("parts") is not None else daily_parts(cfg, conn)) if name == "daily" else []
     with job(cfg, conn, name) as (cli, s):
         if name == "daily":
             s["parts"] = parts

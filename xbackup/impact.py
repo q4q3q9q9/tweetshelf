@@ -179,6 +179,7 @@ def preview(cfg, conn, changes: dict) -> dict:
          'folder_held:<id>' (fetch what waits for an OK), 'action:<job>' / 'action:user:<uid>'
          (a run started by hand), 'action:manual' -> pasted text"""
     items = []
+    plan = None             # action:daily: the parts this preview counted, sent back with the OK
     cur = S.current(cfg)
     unit = _unit(cfg, conn)
     p = cfg["prices"]
@@ -227,7 +228,8 @@ def preview(cfg, conn, changes: dict) -> dict:
             # the parts that are switched on and due, as the run itself decides
             names = {"bookmarks": "action:bookmarks", "folders": "action:folders", "watch": "action:users",
                      "likes": "action:likes", "mine": "action:mine"}
-            parts = {names[p_]: True for p_ in daily_parts(cfg, conn)}
+            plan = daily_parts(cfg, conn)
+            parts = {names[p_]: True for p_ in plan}
             if not parts:
                 add("每日同步", detail="今天没有开着并且到期的付费项：只下载媒体、备份数据库，不调用 X 的付费接口")
                 continue
@@ -276,6 +278,10 @@ def preview(cfg, conn, changes: dict) -> dict:
             from .sync import _backfill_done
             if _backfill_done(conn):
                 from .sync import bookmark_gap_days
+                if get_meta(conn, "bookmarks_inc_resume"):
+                    add("先接着读上次中断的书签", once=100 * unit["bookmark"],
+                        detail=("上次同步没读完，会从停下的位置接着读：每页最多 100 条，这里按 1 页估。"
+                                "还剩几页取决于中断处后面有多少新书签，遇到已存的就停，可能比这多"))
                 gap = bookmark_gap_days(conn)
                 per_run, expected = _bookmark_reads(conn, cur, gap)
                 add("同步全部书签（一次）", once=per_run * unit["bookmark"],
@@ -504,5 +510,6 @@ def preview(cfg, conn, changes: dict) -> dict:
     total_once = round(sum(i["once_usd"] for i in items), 3)
     total_daily = round(sum(i["daily_usd"] for i in items), 3)
     return {"items": items, "once_usd": total_once, "daily_usd": total_daily,
+            **({"plan": {"daily": plan}} if plan is not None else {}),
             "monthly_usd": round(total_daily * 30, 2),
             "costs_money": total_once > 0.0005 or total_daily > 0.0005}

@@ -2808,7 +2808,8 @@ conn.execute("""INSERT INTO sync_state(job_key,last_run_at) VALUES('bookmarks',?
 cur_p = settings.current(cfg)
 stop_p = cur_p["bookmarks.stop_after_known"]
 rate_p = impact_mod._new_bookmarks_per_day(conn)
-pv_b = impact_mod.preview(cfg, conn, {"action:bookmarks": True})["items"][0]
+pv_b = next(i for i in impact_mod.preview(cfg, conn, {"action:bookmarks": True})["items"]
+            if i["label"] == "同步全部书签（一次）")
 want_b = impact_mod._bookmark_items_per_run(rate_p * 7, cur_p["bookmarks.first_page_size"] or aps_p(conn, stop_p), stop_p)
 one_day = impact_mod._bookmark_items_per_run(rate_p, math.ceil(rate_p * 1.15) + stop_p, stop_p)
 check("P2 bookmarks a week after the last sync: the preview uses the run's own span and first page",
@@ -2822,6 +2823,42 @@ check("P2 progress cursor from before a restart: the page is told to reload, and
       {k: r_old[k] for k in ("lost", "seq", "epoch")})
 r_ahead = lan.get(f"/api/media/progress?since={P_.seq + 50}&epoch={P_.epoch}").json()
 check("P2 a cursor ahead of this process's count is treated the same", r_ahead["lost"], r_ahead["seq"])
+
+# ---- P3 second review: the run keeps to the plan the user accepted; resume pass; cursor 0 ---
+for part in jobs_mod.PARTS:
+    cfg.raw[part]["enabled"] = False
+pv_r = lan.post("/api/preview", json={"changes": {"action:daily": True}}).json()
+cfg.raw["mine"]["enabled"] = True                    # the day turns over: mine becomes due
+conn.execute("DELETE FROM sync_state WHERE job_key='part:mine'")
+started_r = []
+saved_rib = jobs_mod.run_in_background
+jobs_mod.run_in_background = lambda cfg_, name, **kw: started_r.append((name, kw))
+r_chg = lan.post("/api/jobs/daily", json={"parts": pv_r["plan"]["daily"]})
+pv_r2 = lan.post("/api/preview", json={"changes": {"action:daily": True}}).json()
+r_ok = lan.post("/api/jobs/daily", json={"parts": pv_r2["plan"]["daily"]})
+r_plain = lan.post("/api/jobs/daily", json={})
+jobs_mod.run_in_background = saved_rib
+check("P3 accepted a $0 plan, then a part became due: not started, asked to confirm again",
+      pv_r["plan"] == {"daily": []} and r_chg.status_code == 409 and "plan_changed" in r_chg.text, (pv_r.get("plan"), r_chg.text))
+check("P3 confirmed again: started with exactly the accepted parts; the scheduler's run carries none",
+      r_ok.status_code == 200 and started_r == [("daily", {"parts": ["mine"]}), ("daily", {})], started_r)
+only_media = (calls_p.clear(), jobs_mod.run(cfg, "daily", parts=[]), list(calls_p))[2]
+check("P3 a run given the accepted plan [] does not start what became due meanwhile", only_media == ["media"], only_media)
+
+set_meta(conn, "bookmarks_inc_resume", json.dumps({"token": "t1", "next_seq": 5, "streak": 0}))
+pv_res = impact_mod.preview(cfg, conn, {"action:bookmarks": True})["items"]
+unit_b = impact_mod._unit(cfg, conn)["bookmark"]
+check("P3 an interrupted bookmark sync: the preview counts the resume page (and says more may follow)",
+      len(pv_res) == 2 and pv_res[0]["label"] == "先接着读上次中断的书签"
+      and abs(pv_res[0]["once_usd"] - round(100 * unit_b, 3)) < 0.001 and "可能比这多" in pv_res[0]["detail"], pv_res)
+set_meta(conn, "bookmarks_inc_resume", None)
+
+r_zero = lan.get("/api/media/progress?since=0&epoch=beforerestart").json()
+r_first = lan.get("/api/media/progress?since=0&epoch=").json()
+check("P3 cursor 0 from before a restart: reload too; a page's very first poll is not a restart",
+      r_zero["lost"] and r_zero["seq"] == media.PROGRESS.seq
+      and r_first["lost"] == media.PROGRESS.changes(0, 200)[3] and r_first["more"] == media.PROGRESS.changes(0, 200)[2],
+      (r_zero["lost"], r_first["lost"]))
 
 for k, v in saved_p.items():
     setattr(jobs_mod, k, v)

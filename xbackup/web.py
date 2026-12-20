@@ -505,9 +505,9 @@ def create_app(cfg) -> FastAPI:
         whose state changed since `since` (so cards update without reloading the page)."""
         P = media.PROGRESS
         since = max(0, since)
-        # a cursor from before a restart (another epoch, or ahead of this process's count)
-        # says nothing about what changed since: start over and have the page reload its state
-        reset = since > 0 and (epoch != P.epoch or since > P.seq)
+        # a cursor from before a restart (another epoch, even at 0, or ahead of this process's
+        # count) says nothing about what changed since: the page reloads its state
+        reset = bool(epoch and epoch != P.epoch) or since > P.seq
         if reset:
             # the page reloads everything it shows (lost), so it continues from here
             p = P.snapshot(P.seq)
@@ -856,6 +856,15 @@ def create_app(cfg) -> FastAPI:
             kw = {"user_id": body["user_id"]} if name == "user" else {}
             if name == "likes-fill" and body.get("limit"):
                 kw["fill_limit"] = int(body["limit"])
+            if name == "daily" and isinstance(body.get("parts"), list):
+                # the parts the user saw in the preview and accepted: if what is due changed in
+                # between (the day turned over, another run finished), ask again
+                parts = [str(x) for x in body["parts"] if str(x) in jobs.PARTS]
+                c_ = db()
+                settings.apply(cfg, c_)
+                if sorted(parts) != sorted(jobs.daily_parts(cfg, c_)):
+                    raise HTTPException(409, "plan_changed: 要同步的内容和刚才预估的不一样了，请重新确认")
+                kw["parts"] = parts
             jobs.run_in_background(cfg, name, **kw)
         except RuntimeError as e:
             raise HTTPException(409, str(e))
