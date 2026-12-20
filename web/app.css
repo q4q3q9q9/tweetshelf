@@ -340,6 +340,7 @@ details.wlist[open] > summary { margin-bottom: 10px; }
 .partchip:hover, .partchip:focus-visible { border-color: var(--accent); }
 .parts.paused .partchip { opacity: .55; }
 .partrow { gap: 10px 14px; }
+.partrow .partsave { margin-left: auto; }
 .panel.flash { animation: panel-flash 1.4s ease-out; }
 @keyframes panel-flash { 0%, 35% { box-shadow: 0 0 0 2px var(--accent); } 100% { box-shadow: 0 0 0 2px transparent; } }
 @media (prefers-reduced-motion: reduce) { .panel.flash { animation: none; } }

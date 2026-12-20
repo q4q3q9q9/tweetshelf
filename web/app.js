@@ -691,10 +691,10 @@
     const parts = jobs.parts || {};
     const every = k => esc(Math.max(1, Math.round(cfg[k] || 1)));
     // one part of the daily run: its own switch and interval, a button to run it now, when it last ran
-    const partRow = (part, everyKey, label, run, runLabel) => `<div class="row partrow">${chk(part + ".enabled", label)}
+    const partRow = (part, everyKey, label, run, runLabel, save = "") => `<div class="row partrow">${chk(part + ".enabled", label)}
       <label class="field inline"><span>每</span><input data-key="${everyKey}" type="number" min="1" max="60" step="1" value="${every(everyKey)}" aria-label="${label}：隔几天一次" style="width:4.5em"><span>天一次</span></label>
       <button class="tool" data-run="${run}" ${running ? "disabled" : ""}>${runLabel}</button>
-      <span class="muted" style="font-size:12px">上次 ${ago(parts[part]?.last_run)}</span></div>`;
+      <span class="muted" style="font-size:12px">上次 ${ago(parts[part]?.last_run)}</span>${save ? `<button class="tool primary partsave" data-save="${save}">保存</button>` : ""}</div>`;
     const PART_UI = [["bookmarks", "全部书签", "bookmarks"], ["folders", "书签文件夹", "folders"], ["watch", "推主", "watch"], ["likes", "喜欢", "likes"], ["mine", "我的推文", "mine"]];
     const auto = cfg["schedule.enabled"];
     const chip = ([part, label, jump]) => { const p = parts[part] || {};
@@ -716,8 +716,7 @@
           ${running ? `<span class="running"><span class="spin"></span>正在运行：${esc(jobName(running.name))}</span>` : ""}<span style="flex:1"></span><a class="linkish" href="#costs">运行记录和费用 ›</a></div></section>
 
       <section class="panel" data-panel="watch" id="p-watch"><h3>推主抓取</h3>
-        ${partRow("watch", "watch.every_days", "每日同步时抓推主的新推文", "users", "立即抓全部推主")}
-        <div class="row" style="margin-top:-6px"><button class="tool primary" data-save="watch">保存</button></div>
+        ${partRow("watch", "watch.every_days", "每日同步时抓推主的新推文", "users", "立即抓全部推主", "watch")}
         <p class="help">想从关注的人里挑？<a href="#follow">去关注列表勾选 ›</a>　也可以直接输入 @用户名、主页链接、推文链接或数字 ID。本地已经有的推主不花钱；没有的要查一次资料，约 $0.01。</p>
         <div class="row"><div class="field" style="flex:1 1 260px"><input id="w-target" placeholder="@用户名 / x.com/... / 数字 ID" aria-label="要添加的推主"></div><button class="tool" id="w-find">查找</button></div>
         <div id="w-cand">${T.cand ? candHtml(modes) : ""}</div>
@@ -763,8 +762,7 @@
 
       <section class="panel" data-panel="mine" id="p-mine"><h3>我的推文</h3>
         <p class="help">你自己发的推文（不含转推），图片和视频一起保存。第一次同步会读 X 给得出的全部（约 3200 条，有花费，保存前显示预估），之后只读新的。更早的推文用下面的「导入 X 数据导出」免费导入。</p>
-        ${partRow("mine", "mine.every_days", "同步我发的推文", "mine", "立即同步我的推文")}
-        <div class="row"><button class="tool primary" data-save="mine">保存</button></div></section>
+        ${partRow("mine", "mine.every_days", "同步我发的推文", "mine", "立即同步我的推文", "mine")}</section>
 
       ${importPanel()}
 
