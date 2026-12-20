@@ -441,7 +441,7 @@ def preview(cfg, conn, changes: dict) -> dict:
                 detail=(f"之前跳过的视频里有 {r[0]} 个会在下次同步时补下，约占 {r[1] / 1048576:.0f} MB 硬盘；不花 API 钱" if r[0]
                         else "只影响以后的视频，不花 API 钱"))
         elif key == "folders.check_every_days":
-            add("文件夹检查间隔", detail="读文件夹清单不扣费；新推文的花费和检查间隔无关")
+            add("文件夹检查间隔", detail=f"每 {new} 天随每日同步检查一次；读文件夹清单不扣费，新推文的花费和检查间隔无关")
         elif key == "folders.confirm_above":
             add("每次检查自动抓的上限", detail=f"所有文件夹合计最多自动抓 {new} 条，每条约 ${folder_post_cost(cfg, conn):.3f} "
                                           f"，一次最多约 ${new * folder_post_cost(cfg, conn):.2f}；放不下的文件夹先不抓，显示费用等你确认")

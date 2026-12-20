@@ -317,3 +317,13 @@ img[src=""] { visibility: hidden; }
 .minibar { display: inline-block; width: 48px; height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; vertical-align: middle; }
 .minibar i { display: block; height: 100%; background: var(--accent); transition: width .5s linear; }
 @media (prefers-reduced-motion: reduce) { .mbar i, .minibar i { transition: none; } .mbar.indet i { animation: none; width: 100%; opacity: .5; } }
+
+/* task page: sub-heading inside a panel, inline number field, folding account list */
+.panel h4.sub { margin: 6px 0 -4px; font-size: 13.5px; padding-top: 12px; border-top: 1px solid var(--line); }
+.panel p.help.sub { margin-top: 0; }
+.field.inline { display: inline-flex; align-items: center; gap: 8px; }
+.field.inline span { white-space: nowrap; }
+details.wlist { display: grid; gap: 12px; }
+details.wlist > summary { cursor: pointer; font-size: 13px; font-weight: 500; padding: 6px 0; list-style-position: inside; }
+details.wlist > summary .muted { font-weight: 400; margin-left: 6px; }
+details.wlist[open] > summary { margin-bottom: 10px; }

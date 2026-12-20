@@ -53,7 +53,7 @@ EDITABLE = {
     "budget.total_usd": _num(0, 10000),
     "budget.min_balance_usd": _num(0, 10000),
     "budget.daily_usd": _num(0, 1000),
-    "folders.check_every_days": _num(0.5, 60),
+    "folders.check_every_days": _num(1, 60, int),   # whole days: folders are checked by the daily run
     "folders.confirm_above": _num(1, 100000, int),
     "folders.unfiled_policy": _choice(POLICY),
     "folders.default_policy": _choice(POLICY),

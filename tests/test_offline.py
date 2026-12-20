@@ -2670,6 +2670,19 @@ st_ = lan.post("/api/media/state", json={"keys": ["km_race"]}).json()
 check("M3 changes dropped before the page asked: reported as lost; state can be reloaded",
       r3["lost"] and st_["media"]["km_race"]["status"] == "done", (r3["lost"], st_))
 
+
+# ---- T1 folder check interval: whole days, at least daily ---------------------------------
+r_bad = settings.save(conn, {"folders.check_every_days": 0.5})
+r_ok = settings.save(conn, {"folders.check_every_days": 3})
+check("TS1 folder interval: half a day refused (the daily run checks it), whole days saved",
+      "errors" in r_bad and r_ok.get("saved") == {"folders.check_every_days": 3}, (r_bad, r_ok))
+from xbackup.jobs import folders_due  # noqa: E402
+conn.execute("""INSERT INTO sync_state(job_key,last_run_at) VALUES('folders',?)
+                ON CONFLICT(job_key) DO UPDATE SET last_run_at=excluded.last_run_at""",
+             ((datetime.now(timezone.utc) - timedelta(hours=13)).isoformat(),))
+cfg.raw["folders"]["check_every_days"] = 0.5      # stored by an older version
+check("TS1 an older half-day value counts as daily", not folders_due(cfg, conn))
+
 print()
 failed = [n for n, ok in results if not ok]
 print(f"{len(results) - len(failed)}/{len(results)} passed")

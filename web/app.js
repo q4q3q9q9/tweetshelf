@@ -673,6 +673,8 @@
 
   // ------------------------------------------------------------------ tasks page
   const T = { cand: null, est: null };
+  const WATCH_FOLD = 8;
+  const watchOpen = n => store.get("watchOpen", null) ?? n <= WATCH_FOLD;
   async function renderTasks() {
     const box = document.getElementById("content");
     const [cfg, watch, jobs, fo, files] = await Promise.all([api("/api/settings"), api("/api/watch"), api("/api/jobs?limit=12"), api("/api/folders"), api("/api/import/files").catch(() => [])]);
@@ -693,8 +695,9 @@
       ${st.held?.posts ? `<div class="banner">文件夹里有 ${st.held.posts} 条还没存的推文在等你确认，全部抓取约 $${st.held.usd.toFixed(2)}。在下面的「X 书签文件夹」里决定抓不抓。</div>` : ""}
 
       <section class="panel" data-panel="schedule"><h3>运行</h3>
-        <p class="help">每天到点自动按顺序跑：书签 → X 文件夹 → 推主 → 下载媒体。也可以手动立刻跑某一项。</p>
+        <p class="help">每天到点自动按顺序跑：书签 → X 书签文件夹 → 推主 → 喜欢与我的推文 → 下载媒体。文件夹可以隔几天才检查一次（读清单免费，只是慢）。也可以手动立刻跑某一项。</p>
         <div class="row">${chk("schedule.enabled", "每天自动同步")}<label class="field" style="grid-template-columns:auto auto;align-items:center;gap:8px"><span>时间</span><input data-key="schedule.daily_time" type="time" value="${esc(cfg["schedule.daily_time"])}"></label>
+          <label class="field inline"><span>文件夹每</span><input data-key="folders.check_every_days" type="number" min="1" max="60" step="1" value="${esc(Math.max(1, Math.round(cfg["folders.check_every_days"] || 1)))}" aria-label="隔几天检查一次文件夹" style="width:4.5em"><span>天检查一次</span></label>
           <button class="tool primary" data-save="schedule">保存</button></div>
         <div class="row">${[["daily", "立即全部同步"], ["bookmarks", "同步全部书签"], ["folders", "只检查文件夹"], ["users", "只抓推主"], ["likes", "同步喜欢"], ["mine", "同步我的推文"], ["media", "只下载媒体"]].map(([k, t]) => `<button class="tool" data-run="${k}" ${running ? "disabled" : ""}>${t}</button>`).join("")}
           ${running ? `<span class="running"><span class="spin"></span>正在运行：${esc(jobName(running.name))}</span>` : ""}</div>
@@ -708,6 +711,7 @@
         <p class="help">想从关注的人里挑？<a href="#follow">去关注列表勾选 ›</a>　也可以直接输入 @用户名、主页链接、推文链接或数字 ID。本地已经有的推主不花钱；没有的要查一次资料，约 $0.01。</p>
         <div class="row"><div class="field" style="flex:1 1 260px"><input id="w-target" placeholder="@用户名 / x.com/... / 数字 ID" aria-label="要添加的推主"></div><button class="tool" id="w-find">查找</button></div>
         <div id="w-cand">${T.cand ? candHtml(modes) : ""}</div>
+        ${watch.length ? `<details class="wlist" ${watchOpen(watch.length) ? "open" : ""}><summary>已添加 ${watch.length} 个推主${watch.some(w => !w.enabled) ? `<span class="muted">（${watch.filter(w => w.enabled).length} 个在抓）</span>` : ""}</summary>` : ""}
         ${watch.length ? `<div class="row wbulk"><span class="muted" style="font-size:12px" id="wb-count">勾选推主后批量修改回溯：</span>
           <select id="wb-mode" aria-label="新的回溯方式">${modes.map(([v, t]) => `<option value="${v}" ${(W.mode || "all-max") === v ? "selected" : ""}>${t}</option>`).join("")}</select>
           <input id="wb-value" type="number" min="1" value="${esc(W.value || 50)}" aria-label="条数或月数" style="width:6em" ${["count", "months"].includes(W.mode || "all-max") ? "" : "hidden"}>
@@ -721,11 +725,23 @@
             <td class="muted" style="font-size:12px;white-space:normal;min-width:150px;max-width:240px">${esc(modeLabel(w.backfill_mode, w.backfill_value))}${w.backfill_mode && w.backfill_mode !== "now" ? (w.backfill_done ? " ✓" : " · 待执行") : ""}${fewHint(w)}</td>
             <td class="num">${w.stored}</td><td class="muted" style="font-size:12px">${ago(w.last_run_at)}</td>
             <td><div class="row" style="flex-wrap:nowrap"><button class="tool" data-wrun ${running ? "disabled" : ""}>立即抓</button><button class="tool danger" data-wdel>移除</button></div></td></tr>`).join("") || `<tr><td colspan="10" class="muted">还没有添加推主</td></tr>`}
-        </tbody></table></div></section>
+        </tbody></table></div>${watch.length ? "</details>" : ""}</section>
 
-      <section class="panel" data-panel="bookmarks"><h3>书签</h3>
-        <p class="help">默认什么都不抓。打开下面的开关会同步你的全部书签（第一次最多 800 条，有花费，保存前会显示预估）；不打开的话，只抓下面你选了「下载 / 只存文字」的文件夹。</p>
-        <div class="row">${chk("bookmarks.enabled", "每天同步全部书签")}<button class="tool primary" data-save="bookmarks">保存</button></div></section>
+      <section class="panel" data-panel="bookmarks" id="p-bookmarks"><h3>书签</h3>
+        <p class="help">默认什么都不抓。两种方式可以单用，也可以一起用：<br>
+          <b>按 X 书签文件夹抓</b>：下面每个文件夹选「下载」或「只存文字」才会抓。读文件夹清单免费，只为还没存的推文付费。文件夹是 X Premium 的功能。<br>
+          <b>同步全部书签</b>：读 X 的书签总列表，能补上不在任何文件夹里的书签，但只看得到最近 800 条（第一次有花费，保存前会显示预估）。打开后，设成「跳过」的文件夹里的书签也会存下文字；图片和视频仍按各文件夹的设置。</p>
+        <div class="row">${chk("bookmarks.enabled", "每天同步全部书签")}</div>
+        <div class="form" data-unfiled style="${cfg["bookmarks.enabled"] ? "" : "display:none"}">${sel("folders.unfiled_policy", "不在任何文件夹的书签：图片和视频", pol)}</div>
+        <h4 class="sub">X 书签文件夹</h4>
+        <p class="help sub">读文件夹清单免费，抓推文内容收费。一次检查里，所有文件夹合计最多自动抓下面设置的条数；放不下的文件夹先不抓，显示预计费用等你确认。上次检查：${ago(fo.last_check)}。<br>第一次会把每个文件夹的清单读到底，X 有频率限制，书签多时要等几十分钟；之后读到没有新内容的一页就停。也可以点「导入链接」粘贴推文链接，按这个文件夹的设置保存。</p>
+        <div class="tablewrap"><table><thead><tr><th>文件夹</th><th>媒体</th><th class="num">已知</th><th class="num">已存</th><th>上次检查</th><th></th></tr></thead><tbody>
+          ${fo.folders.map(f => `<tr><td>${esc(f.name)}</td><td><select data-fpol="${esc(f.folder_id)}" aria-label="${esc(f.name)} 的下载方式">${pol.map(([v, t]) => `<option value="${v}" ${f.media_policy === v ? "selected" : ""}>${t}</option>`).join("")}</select></td>
+            <td class="num">${f.item_count ?? 0}</td><td class="num">${f.stored}</td><td class="muted" style="font-size:12px">${ago(f.last_synced_at)}</td>
+            <td><button class="tool" data-fimport="${esc(f.folder_id)}" ${f.media_policy === "skip" ? `disabled title="先把下载方式改成「下载」或「只存文字」"` : ""}>导入链接</button>${f.held ? `<div class="row" style="margin-top:6px"><span class="warn-text" style="font-size:12px">${f.held.posts} 条待确认 · 约 $${f.held.usd.toFixed(2)}</span><button class="tool" data-held="fetch" data-fid="${esc(f.folder_id)}" data-posts="${f.held.posts}" ${running ? "disabled" : ""}>抓取</button><button class="tool" data-held="decline" data-fid="${esc(f.folder_id)}" data-posts="${f.held.posts}">不抓</button></div>` : ""}</td></tr>`).join("") || `<tr><td colspan="6" class="muted">还没有同步，点上面的「只检查文件夹」</td></tr>`}
+        </tbody></table></div>
+        <div class="form">${inp("folders.confirm_above", "每次检查最多自动抓多少条新推文", "number", 'step="1" min="1"')}${sel("folders.default_policy", "新出现的文件夹默认", pol)}</div>
+        <div class="row"><button class="tool primary" data-save="bookmarks">保存</button></div></section>
 
       <section class="panel" data-panel="owned" id="p-owned"><h3>喜欢与我的推文</h3>
         <p class="help">都只能读你自己的账号：X 从 2024 年 6 月起把所有人的喜欢设为私密，别人的喜欢读不到。第一次同步会读 X 给得出的全部（有花费，保存前显示预估），之后每天只读新的。
@@ -735,16 +751,6 @@
         <div class="row"><button class="tool primary" data-save="owned">保存</button></div></section>
 
       ${importPanel()}
-
-      <section class="panel" data-panel="folders"><h3>X 书签文件夹</h3>
-        <p class="help">读文件夹清单免费，抓推文内容收费。一次检查里，所有文件夹合计最多自动抓下面设置的条数；放不下的文件夹先不抓，显示预计费用等你确认。上次检查：${ago(fo.last_check)}。<br>第一次会把每个文件夹的清单读到底，X 有频率限制，书签多时要等几十分钟；之后读到没有新内容的一页就停。也可以点「导入链接」粘贴推文链接，按这个文件夹的设置保存。</p>
-        <div class="tablewrap"><table><thead><tr><th>文件夹</th><th>媒体</th><th class="num">已知</th><th class="num">已存</th><th>上次检查</th><th></th></tr></thead><tbody>
-          ${fo.folders.map(f => `<tr><td>${esc(f.name)}</td><td><select data-fpol="${esc(f.folder_id)}" aria-label="${esc(f.name)} 的下载方式">${pol.map(([v, t]) => `<option value="${v}" ${f.media_policy === v ? "selected" : ""}>${t}</option>`).join("")}</select></td>
-            <td class="num">${f.item_count ?? 0}</td><td class="num">${f.stored}</td><td class="muted" style="font-size:12px">${ago(f.last_synced_at)}</td>
-            <td><button class="tool" data-fimport="${esc(f.folder_id)}" ${f.media_policy === "skip" ? `disabled title="先把下载方式改成「下载」或「只存文字」"` : ""}>导入链接</button>${f.held ? `<div class="row" style="margin-top:6px"><span class="warn-text" style="font-size:12px">${f.held.posts} 条待确认 · 约 $${f.held.usd.toFixed(2)}</span><button class="tool" data-held="fetch" data-fid="${esc(f.folder_id)}" data-posts="${f.held.posts}" ${running ? "disabled" : ""}>抓取</button><button class="tool" data-held="decline" data-fid="${esc(f.folder_id)}" data-posts="${f.held.posts}">不抓</button></div>` : ""}</td></tr>`).join("") || `<tr><td colspan="6" class="muted">还没有同步，点上面的「只检查文件夹」</td></tr>`}
-        </tbody></table></div>
-        <div class="form">${inp("folders.check_every_days", "检查间隔（天）", "number", 'step="0.5" min="0.5"')}${inp("folders.confirm_above", "每次检查最多自动抓多少条新推文", "number", 'step="1" min="1"')}${sel("folders.unfiled_policy", "不在任何文件夹的书签", pol)}${sel("folders.default_policy", "新出现的文件夹默认", pol)}</div>
-        <div class="row"><button class="tool primary" data-save="folders">保存</button></div></section>
 
       <section class="panel" data-panel="budget"><h3>费用闸门</h3>
         <p class="help">任何一道触发都会停下来，等你在这里恢复。当前余额 ${money(st.balance)}，累计估算花费 ${money3(st.spent_total)}，今天 ${money3(st.spent_today)}。</p>
@@ -1266,7 +1272,10 @@
         await api("/api/watch/" + wrow.dataset.w, { method: "DELETE" }); toast("已移除（已存的推文保留）"); return renderTasks(); }
       if (wrow && t.closest("[data-wrun]")) { if (!(await confirmChange({ ["action:user:" + wrow.dataset.w]: true }, "立即抓取"))) return; try { await api("/api/jobs/user", { method: "POST", body: { user_id: wrow.dataset.w } }); toast("开始抓取"); await refreshStatus(); renderTasks(); } catch (err) { toast(err.message); } return; }
     });
+    // remember the account list folded or open only when the user clicks it (rendering it open fires "toggle" too)
+    document.addEventListener("click", e => { const sm = e.target.closest?.("details.wlist > summary"); if (sm) store.set("watchOpen", !sm.parentElement.open); }, true);
     document.addEventListener("change", async e => {
+      if (e.target.matches('[data-key="bookmarks.enabled"]')) { const u = document.querySelector("[data-unfiled]"); if (u) u.style.display = e.target.checked ? "" : "none"; }
       const t = e.target;
       if (t.id === "date") { S.date = t.value; return loadFirst(); }
       if (t.id === "w-mode") { T.mode = t.value; const v = document.getElementById("w-value"); if (v) T.value = Number(v.value); saveCandOpts(); await renderTasks(); return updateEstimate(); }

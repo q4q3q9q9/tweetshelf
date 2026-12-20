@@ -42,7 +42,7 @@ mine:
 folders:
   default_policy: skip       # newly discovered X folders: download | text_only | skip (opt-in)
   unfiled_policy: skip       # media of bookmarks that are in no X folder (only matters when bookmarks.enabled)
-  check_every_days: 1        # reading a folder's list is free; only posts not stored yet cost money
+  check_every_days: 1        # whole days, checked by the daily run; reading a list is free, only new posts cost
   confirm_above: 100         # one check fetches at most this many new posts (all folders together); a folder
                              # that does not fit waits until you confirm its estimated cost (web page,
                              # or `xb folder-fetch`)

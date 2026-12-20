@@ -174,7 +174,8 @@ def backup_db(cfg) -> str:
 
 def folders_due(cfg, conn) -> bool:
     row = conn.execute("SELECT last_run_at FROM sync_state WHERE job_key='folders'").fetchone()
-    every = float(cfg["folders"].get("check_every_days") or 1)
+    # checked by the daily run, so never more often than daily (older versions allowed 0.5)
+    every = max(1.0, float(cfg["folders"].get("check_every_days") or 1))
     if row is None or not row["last_run_at"]:
         return True
     last = datetime.fromisoformat(row["last_run_at"].replace("Z", "+00:00"))
