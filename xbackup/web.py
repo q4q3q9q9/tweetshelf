@@ -504,8 +504,18 @@ def create_app(cfg) -> FastAPI:
         """Light poll for the page while media downloads: in memory, plus the rows of media
         whose state changed since `since` (so cards update without reloading the page)."""
         p = media.PROGRESS.snapshot(max(0, since))
-        changed = list(dict.fromkeys(p.pop("finished")))[-200:]
-        return {**p, "running": _running_out(cfg), "media": _media_by_key(db(), changed)}
+        p.pop("finished"), p.pop("lost")
+        keys, cursor, more, lost = media.PROGRESS.changes(max(0, since), 200)
+        # seq: where the next call continues (only as far as returned); more: call again now;
+        # lost: changes were dropped before this page asked, so it reloads what it shows
+        return {**p, "seq": cursor, "more": more, "lost": lost, "running": _running_out(cfg),
+                "media": _media_by_key(db(), keys)}
+
+    @app.post("/api/media/state")
+    def media_state(body: dict = Body(...)):
+        """Current state of the given media (the page reloads what it shows after `lost`)."""
+        keys = list(dict.fromkeys(str(k) for k in (body.get("keys") or [])))[:500]
+        return {"media": _media_by_key(db(), keys)}
 
     @app.post("/api/media/sizes")
     def media_sizes(body: dict = Body(...)):

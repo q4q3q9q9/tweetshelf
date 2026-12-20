@@ -24,6 +24,10 @@ MAX_ATTEMPTS = 5
 CDN_SUFFIX = ".twimg.com"
 
 
+# a download the user asked for (forced) that has not run yet; NULL-safe (skip_reason may be NULL)
+NOT_FORCED = "NOT (download_status='pending' AND COALESCE(skip_reason,'')='forced')"
+
+
 class BadHost(ValueError):
     """The address is not on X's CDN; nothing was requested."""
 
@@ -98,6 +102,17 @@ class Progress:
     def stop(self) -> None:
         with self.lock:
             self.active, self.items = False, {}
+
+    def changes(self, since: int, limit: int) -> tuple[list[str], int, bool, bool]:
+        """Media changed after `since`, oldest first, at most `limit` entries:
+        (keys, cursor for the next call, more waiting, lost: older changes already dropped)."""
+        with self.lock:
+            oldest = self.finished[0][0] if self.finished else self.seq + 1
+            lost = since < self.seq and since + 1 < oldest
+            after = [(q, k) for q, k in self.finished if q > since]
+            part = after[:limit]
+            cursor = part[-1][0] if len(after) > limit else self.seq
+            return list(dict.fromkeys(k for _, k in part)), cursor, len(after) > limit, lost
 
     def snapshot(self, since: int = 0) -> dict:
         with self.lock:
@@ -284,7 +299,7 @@ def _run_media(conn, cfg, limit: int, echo) -> dict:
             if m["download_status"] != "skipped" or m["skip_reason"] != "policy":
                 # never over a download the user asked for after this run read its list
                 if conn.execute("""UPDATE media SET download_status='skipped', skip_reason='policy' WHERE media_key=?
-                                   AND NOT (download_status='pending' AND skip_reason='forced')""",
+                                   AND """ + NOT_FORCED,
                                 (m["media_key"],)).rowcount:
                     PROGRESS.changed(m["media_key"])
             stats["skipped"] += 1
@@ -347,12 +362,17 @@ def _run_media(conn, cfg, limit: int, echo) -> dict:
                     tmp.unlink(missing_ok=True)
                 except Exception:
                     pass
-            conn.execute(
-                """UPDATE media SET download_status='skipped', skip_reason='too_large', bytes=?, thumb_path=?,
-                   last_error=? WHERE media_key=?""",
-                (e.size, str(thumb_rel) if (data / thumb_rel).exists() else None,
-                 f"over {cap // 1048576} MB limit" + ("" if e.exact else " (size unknown; stopped there)"),
-                 m["media_key"]))
+            if not conn.execute(
+                    """UPDATE media SET download_status='skipped', skip_reason='too_large', bytes=?, thumb_path=?,
+                       last_error=? WHERE media_key=? AND """ + NOT_FORCED,
+                    (e.size, str(thumb_rel) if (data / thumb_rel).exists() else None,
+                     f"over {cap // 1048576} MB limit" + ("" if e.exact else " (size unknown; stopped there)"),
+                     key)).rowcount:
+                # the user asked for it while its size was checked: keep that request and take it
+                # again in this run, without the size limit
+                tried.discard(key)
+                conn.execute("UPDATE media SET bytes=? WHERE media_key=? AND bytes IS NULL", (e.size, key))
+                log.info(kv("media.forced_while_checked", media_key=key, bytes=e.size))
             log.info(kv("media.too_large", media_key=m["media_key"], tweet_id=m["tweet_id"],
                         bytes=e.size, exact=e.exact, limit_mb=cap // 1048576))
         except BadHost as e:

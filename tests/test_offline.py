@@ -2623,6 +2623,53 @@ check("M2 forced after the run passed it over (policy skip): downloaded in the s
       conn.execute("SELECT download_status FROM media WHERE media_key='km_late'").fetchone()[0] == "done"
       and "/media/late.png" in asked, asked)
 
+
+# ---- M3 review: forced while its size is checked; NULL skip_reason; progress cursor --------
+with tx(conn):
+    conn.execute("INSERT INTO tweets(tweet_id,author_id,text,created_at,raw_json,first_seen_at) VALUES('97603','1','m','2026-11-07T00:00:00.000Z','{}','x')")
+    conn.execute("INSERT INTO tweet_sources(tweet_id,source,first_seen_at) VALUES('97603','manual','x')")    # download
+    conn.execute("INSERT INTO media(media_key,type,remote_url,download_status) VALUES('km_race','video','https://video.twimg.com/race.mp4','pending')")
+    conn.execute("INSERT INTO tweet_media VALUES('97603','km_race',0)")
+reqs = []
+def m3_cdn(req):
+    reqs.append(req.method)
+    if req.method == "HEAD":     # the user clicks "download" while the size is being checked
+        conn.execute("UPDATE media SET download_status='pending', skip_reason='forced', attempts=0 WHERE media_key='km_race'")
+        return httpx.Response(200, headers={"content-length": str(500 << 20)})
+    return httpx.Response(200, content=b"v" * 1000)
+media.httpx.Client = lambda *a, **k: orig_client(transport=httpx.MockTransport(m3_cdn))
+cfg.raw["media"]["max_video_mb"] = 20
+media.run_media(conn, cfg, echo=lambda *_: None)
+media.httpx.Client = orig_client
+st3 = conn.execute("SELECT download_status, skip_reason FROM media WHERE media_key='km_race'").fetchone()
+check("M3 forced while its size was checked: not put back to 'too large', downloaded in the same run",
+      tuple(st3) == ("done", None) and reqs == ["HEAD", "GET"], (tuple(st3), reqs))
+
+with tx(conn):
+    conn.execute("INSERT INTO tweets(tweet_id,author_id,text,created_at,raw_json,first_seen_at) VALUES('97604','1','m','2026-11-08T00:00:00.000Z','{}','x')")
+    conn.execute("INSERT INTO tweet_sources(tweet_id,source,first_seen_at) VALUES('97604','bookmark','x')")   # unfiled: skip
+    conn.execute("INSERT INTO media(media_key,type,remote_url,download_status) VALUES('km_new','photo','https://pbs.twimg.com/n.png','pending')")
+    conn.execute("INSERT INTO tweet_media VALUES('97604','km_new',0)")
+media.run_media(conn, cfg, echo=lambda *_: None)
+check("M3 new media (skip_reason NULL) skipped by policy is written as skipped",
+      tuple(conn.execute("SELECT download_status, skip_reason FROM media WHERE media_key='km_new'").fetchone()) == ("skipped", "policy"))
+
+base = media.PROGRESS.seq
+for _ in range(201):
+    media.PROGRESS.changed("km_new")
+media.PROGRESS.changed("km_race")         # the 202nd change, after the page's 200
+r1 = lan.get(f"/api/media/progress?since={base}").json()
+r2 = lan.get(f"/api/media/progress?since={r1['seq']}").json()
+check("M3 more than 200 changes: cursor stops at what was returned, the rest comes next",
+      r1["more"] and r1["seq"] == base + 200 and list(r1["media"]) == ["km_new"]
+      and not r2["more"] and set(r2["media"]) == {"km_new", "km_race"} and r2["seq"] == media.PROGRESS.seq, (r1["seq"], r2))
+for _ in range(600):
+    media.PROGRESS.changed("km_new")
+r3 = lan.get(f"/api/media/progress?since={base}").json()
+st_ = lan.post("/api/media/state", json={"keys": ["km_race"]}).json()
+check("M3 changes dropped before the page asked: reported as lost; state can be reloaded",
+      r3["lost"] and st_["media"]["km_race"]["status"] == "done", (r3["lost"], st_))
+
 print()
 failed = [n for n, ok in results if not ok]
 print(f"{len(results) - len(failed)}/{len(results)} passed")

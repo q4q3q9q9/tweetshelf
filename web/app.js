@@ -365,12 +365,23 @@
     let r;
     try { r = await api(`/api/media/progress?since=${MP.since}`); } catch { MP.busy = false; return; }
     MP.busy = false; MP.since = r.seq;
+    if (r.lost) await reloadMediaState();
     if (Object.keys(r.media).length) mediaChanged(r.media);
     applyProgress(r.items);
-    if (S.status) S.status.running = r.running;
+    // only the chip: S.status stays with refreshStatus, which notices the job ending (toast,
+    // re-enabling the task page's buttons); when this poll sees the end first, it asks for that
     document.getElementById("runchip").innerHTML = runchipHtml(r.running);
+    if (S.status?.running && !r.running) refreshStatus();
     const waiting = S.items.some(t => t.media.some(queuedDl));
-    if (r.active || (r.running && waiting)) MP.timer = setTimeout(pollMedia, document.hidden ? 4000 : 1000);
+    if (r.more) MP.timer = setTimeout(pollMedia, 0);
+    else if (r.active || (r.running && waiting)) MP.timer = setTimeout(pollMedia, document.hidden ? 4000 : 1000);
+  }
+  // changes were dropped before this page asked for them: read what it shows again
+  async function reloadMediaState() {
+    const keys = [...new Set(S.items.flatMap(t => [...t.media, ...(t.quoted?.media || [])].map(m => m.key)))];
+    for (let k = 0; k < keys.length; k += 500) {
+      try { mediaChanged((await api("/api/media/state", { method: "POST", body: { keys: keys.slice(k, k + 500) } })).media); } catch {}
+    }
   }
   const kickMedia = () => { if (!MP.timer && !MP.busy) pollMedia(); };
   // sizes of media not downloaded yet: asked once per item (a free HEAD request on the server)
