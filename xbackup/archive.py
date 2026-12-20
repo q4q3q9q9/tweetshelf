@@ -371,11 +371,10 @@ def _import_mine(cfg, conn, a: Archive, me: str, acct: dict) -> dict:
 
 
 def _poster(cfg, url: str | None, dest: Path) -> None:
-    import httpx
-    from .media import _thumb
+    from .media import _thumb, cdn_client
     if not url:
         raise ValueError("no poster")
-    with httpx.Client(proxy=cfg.proxy, timeout=20, follow_redirects=True) as http:
+    with cdn_client(cfg, timeout=20) as http:
         r = http.get(url)
         r.raise_for_status()
     tmp = dest.with_name(dest.name + ".src")

@@ -103,18 +103,44 @@ def replay_pending(cli: XClient, conn) -> int:
     return len(rows)
 
 
-def auto_page_size(conn, stop_after: int) -> int:
-    """Expected new bookmarks since the last run (recent daily rate x days elapsed) plus the
-    known ones we need to see before stopping. Every returned bookmark is billed with its
-    media, so reading one right-sized page beats reading 20 + 40."""
-    from .impact import _new_bookmarks_per_day
+def bookmark_gap_days(conn) -> float:
+    """Days since the last bookmark sync (1 before the first): how much a sync now has to read."""
     st = conn.execute("SELECT last_run_at FROM sync_state WHERE job_key='bookmarks'").fetchone()
-    days = 1.0
     if st and st["last_run_at"]:
         last = datetime.fromisoformat(st["last_run_at"].replace("Z", "+00:00"))
-        days = max(0.1, (datetime.now(timezone.utc) - last).total_seconds() / 86400)
+        return max(0.1, (datetime.now(timezone.utc) - last).total_seconds() / 86400)
+    return 1.0
+
+
+def auto_page_size(conn, stop_after: int, days: float | None = None) -> int:
+    """Expected new bookmarks since the last run (recent daily rate x days elapsed) plus the
+    known ones we need to see before stopping. Every returned bookmark is billed with its
+    media, so reading one right-sized page beats reading 20 + 40. `days`: for a run that is
+    not now (the cost preview of an interval)."""
+    from .impact import _new_bookmarks_per_day
+    days = bookmark_gap_days(conn) if days is None else days
     expected = _new_bookmarks_per_day(conn) * days
     return max(5, min(100, math.ceil(expected * 1.15) + stop_after))
+
+
+def pending_lookups(conn) -> dict:
+    """Responses paid for in an interrupted run and not stored yet: the next paid run finishes
+    them first (replay_pending), looking up the quoted posts and authors they still miss."""
+    rows = conn.execute("SELECT payload FROM pending_payloads WHERE source<>'referenced'").fetchall()
+    posts, users = set(), set()
+    for r in rows:
+        j = json.loads(r["payload"])
+        data = j.get("data") or []
+        for t in data if isinstance(data, list) else [data]:
+            if conn.execute("SELECT 1 FROM ignored_tweets WHERE tweet_id=?", (t.get("id"),)).fetchone():
+                continue
+            if t.get("author_id"):
+                users.add(t["author_id"])
+            posts.update(x["id"] for x in t.get("referenced_tweets") or [] if x.get("type") in ("quoted", "retweeted"))
+    users = {u for u in users if not conn.execute("SELECT 1 FROM users WHERE user_id=?", (u,)).fetchone()}
+    posts = {i for i in posts if not conn.execute(
+        "SELECT 1 FROM tweets WHERE tweet_id=? UNION SELECT 1 FROM ignored_tweets WHERE tweet_id=?", (i, i)).fetchone()}
+    return {"payloads": len(rows), "posts": len(posts), "users": len(users)}
 
 
 def _backfill_done(conn) -> bool:

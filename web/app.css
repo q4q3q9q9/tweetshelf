@@ -178,7 +178,7 @@ a { color: var(--accent); }
 /* ---------- panels (tasks / costs) */
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; display: grid; gap: 14px; min-width: 0; }
 .panel h3 { margin: 0; font-size: 15px; }
-.panel p.help { margin: -8px 0 0; color: var(--muted); font-size: 12.5px; max-width: 70ch; }
+.panel p.help { margin: -8px 0 0; color: var(--muted); font-size: 12.5px; }
 .panels { display: grid; gap: 16px; max-width: 980px; width: 100%; }
 .form { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px 16px; }
 .field { display: grid; gap: 4px; font-size: 13px; min-width: 0; }
@@ -296,3 +296,52 @@ a.tag.local:hover { background: var(--accent-soft); color: var(--accent); }
 img[src=""] { visibility: hidden; }
 .ava, .frow img, .ucard img, .wuser img { background: var(--raised); }
 .linkish.danger { color: var(--warn); }
+
+/* media state on cards: downloaded or not, size, download button, live progress */
+.mchip { position: absolute; left: 8px; bottom: 8px; max-width: calc(100% - 64px); display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px;
+  font: 500 11px var(--f-mono); color: #fff; background: rgb(0 0 0 / .6); border-radius: 6px; padding: 3px 6px; z-index: 1; }
+.mchip.warn { background: color-mix(in srgb, var(--warn) 88%, black); }
+.mchip.bad { background: rgb(120 30 30 / .85); }
+.mchip.dling { background: rgb(0 0 0 / .72); min-width: 130px; right: 8px; max-width: none; }
+.thumb:has(.mchip.dling) .badge.dur { display: none; }
+.mchip .mdl { font: inherit; color: inherit; background: rgb(255 255 255 / .22); border: 0; border-radius: 4px; padding: 2px 7px; cursor: pointer; }
+.mchip .mdl:hover, .mchip .mdl:focus-visible { background: rgb(255 255 255 / .38); }
+.mchip .mdl:disabled { opacity: .6; cursor: default; }
+.mbar { flex: 1 0 100%; height: 3px; background: rgb(255 255 255 / .25); border-radius: 2px; overflow: hidden; }
+.mbar[hidden] { display: none; }
+.mbar i { display: block; height: 100%; width: 0; background: #fff; transition: width .5s linear; }
+.mbar.indet i { width: 30%; animation: mbar-indet 1.2s linear infinite; }
+@keyframes mbar-indet { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+.mchip.big { position: static; max-width: none; min-width: 260px; font-size: 13px; padding: 10px 14px; justify-content: center; }
+.mchip.big .mbar { height: 5px; }
+.minibar { display: inline-block; width: 48px; height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; vertical-align: middle; }
+.minibar i { display: block; height: 100%; background: var(--accent); transition: width .5s linear; }
+@media (prefers-reduced-motion: reduce) { .mbar i, .minibar i { transition: none; } .mbar.indet i { animation: none; width: 100%; opacity: .5; } }
+
+/* task page: sub-heading inside a panel, inline number field, folding account list */
+.panel h4.sub { margin: 6px 0 -4px; font-size: 13.5px; padding-top: 12px; border-top: 1px solid var(--line); }
+.panel p.help.sub { margin-top: 0; }
+.field.inline { display: inline-flex; align-items: center; gap: 8px; }
+.field.inline span { white-space: nowrap; }
+details.wlist { display: grid; gap: 12px; }
+details.wlist > summary { cursor: pointer; font-size: 13px; font-weight: 500; padding: 6px 0; list-style-position: inside; }
+details.wlist > summary .muted { font-weight: 400; margin-left: 6px; }
+details.wlist[open] > summary { margin-bottom: 10px; }
+
+/* run panel: each part's state; click to jump to its settings */
+.parts { display: flex; flex-wrap: wrap; gap: 8px; }
+.partchip { display: inline-grid; gap: 2px; text-align: left; font: inherit; font-size: 12px; padding: 7px 12px; border-radius: 10px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--bg); color: var(--fg, inherit); }
+.partchip b { font-weight: 500; font-size: 13px; }
+.partchip span { color: var(--muted); }
+.partchip.on { border-color: color-mix(in srgb, var(--ok) 55%, var(--line)); }
+.partchip.on span { color: var(--ok); }
+.partchip.off b { color: var(--muted); }
+.partchip:hover, .partchip:focus-visible { border-color: var(--accent); }
+.parts.paused .partchip { opacity: .55; }
+.partrow { gap: 10px 14px; }
+.partrow .partsave { margin-left: auto; }
+.panel.flash { animation: panel-flash 1.4s ease-out; }
+@keyframes panel-flash { 0%, 35% { box-shadow: 0 0 0 2px var(--accent); } 100% { box-shadow: 0 0 0 2px transparent; } }
+@media (prefers-reduced-motion: reduce) { .panel.flash { animation: none; } }
+table.runs td.upd { font-size: 12px; line-height: 1.6; min-width: 260px; }

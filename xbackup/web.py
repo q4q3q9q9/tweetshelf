@@ -17,7 +17,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import impact, jobs, manual, oauth, profile, settings, sidebar
+from . import impact, jobs, manual, media, oauth, profile, settings, sidebar
 from . import setup as xsetup
 from .db import connect, get_meta, now, set_meta, tx
 from .log import kv, log, setup as setup_logging
@@ -99,12 +99,34 @@ def _media_for(conn, ids: list[str]) -> dict[str, list]:
     for m in conn.execute(
             f"""SELECT tm.tweet_id, tm.position, m.* FROM tweet_media tm JOIN media m USING(media_key)
                 WHERE tm.tweet_id IN ({q}) ORDER BY tm.tweet_id, tm.position""", ids):
-        out[m["tweet_id"]].append({
-            "type": m["type"], "w": m["width"], "h": m["height"], "duration_ms": m["duration_ms"],
-            "src": _file_url(m["local_path"]), "thumb": _file_url(m["thumb_path"] or (m["local_path"] if m["type"] == "photo" else None)),
-            "status": m["download_status"], "alt": m["alt_text"], "key": m["media_key"],
-            "bytes": m["bytes"], "skip": m["skip_reason"]})
+        out[m["tweet_id"]].append(_media_out(m))
     return out
+
+
+def _media_out(m) -> dict:
+    return {
+        "type": m["type"], "w": m["width"], "h": m["height"], "duration_ms": m["duration_ms"],
+        "src": _file_url(m["local_path"]), "thumb": _file_url(m["thumb_path"] or (m["local_path"] if m["type"] == "photo" else None)),
+        "status": m["download_status"], "alt": m["alt_text"], "key": m["media_key"],
+        "bytes": m["bytes"], "skip": m["skip_reason"],
+        # over the size limit, and the server did not say the size: bytes is only a lower bound
+        "bytes_min": bool(m["skip_reason"] == "too_large" and "size unknown" in (m["last_error"] or ""))}
+
+
+def _media_by_key(conn, keys: list[str]) -> dict[str, dict]:
+    if not keys:
+        return {}
+    return {m["media_key"]: _media_out(m) for m in conn.execute(
+        f"SELECT * FROM media WHERE media_key IN ({','.join('?' * len(keys))})", keys)}
+
+
+def _running_out(cfg) -> dict | None:
+    """The running job for the page; while media downloads in this process, with its progress."""
+    r = jobs.running(cfg)
+    if r and r.get("step") == "media" and media.PROGRESS.active:
+        p = media.PROGRESS.snapshot(media.PROGRESS.seq)
+        r = {**r, "media": {"done": p["done"], "total": p["total"]}}
+    return r
 
 
 def _tweets_out(conn, rows) -> list[dict]:
@@ -120,7 +142,7 @@ def _tweets_out(conn, rows) -> list[dict]:
             originals[r["tweet_id"]] = r
     shown = {r["tweet_id"]: originals.get(r["retweeted_id"], r) if r["retweeted_id"] else r for r in rows}
     quoted_ids = [v["quoted_id"] for v in shown.values() if v["quoted_id"]]
-    media = _media_for(conn, ids + list(originals) + quoted_ids)
+    media_of = _media_for(conn, ids + list(originals) + quoted_ids)
     users = {}
     quoted = {}
     if quoted_ids:
@@ -153,14 +175,14 @@ def _tweets_out(conn, rows) -> list[dict]:
         qt = quoted.get(v["quoted_id"]) if v["quoted_id"] else None
         out.append({
             "id": r["tweet_id"], "text": v["text"], "created_at": r["created_at"], "lang": v["lang"],
-            "url": v["url"], "author": user(v["author_id"]), "media": media.get(v["tweet_id"], []),
+            "url": v["url"], "author": user(v["author_id"]), "media": media_of.get(v["tweet_id"], []),
             "retweeted_by": user(r["author_id"]) if v is not r else None,
             "bookmarked": bool(r["is_bookmarked"]), "folders": folders.get(r["tweet_id"], []),
             "tags": tags.get(r["tweet_id"], []),
             "is_reply": bool(v["reply_to_id"]),
             "partial": bool(v["partial"]),
             "quoted": {"id": qt["tweet_id"], "text": qt["text"], "author": user(qt["author_id"]),
-                       "media": media.get(qt["tweet_id"], [])[:4], "url": qt["url"]} if qt else
+                       "media": media_of.get(qt["tweet_id"], [])[:4], "url": qt["url"]} if qt else
                       ({"id": v["quoted_id"], "missing": True} if v["quoted_id"] else None),
         })
     return out
@@ -477,6 +499,40 @@ def create_app(cfg) -> FastAPI:
                 r["media"] = "queued"      # the running job downloads media at its end
         return r
 
+    @app.get("/api/media/progress")
+    def media_progress(since: int = 0, epoch: str = ""):
+        """Light poll for the page while media downloads: in memory, plus the rows of media
+        whose state changed since `since` (so cards update without reloading the page)."""
+        P = media.PROGRESS
+        since = max(0, since)
+        # a cursor from before a restart (another epoch, even at 0, or ahead of this process's
+        # count) says nothing about what changed since: the page reloads its state
+        reset = bool(epoch and epoch != P.epoch) or since > P.seq
+        if reset:
+            # the page reloads everything it shows (lost), so it continues from here
+            p = P.snapshot(P.seq)
+            keys, cursor, more, lost = [], P.seq, False, True
+        else:
+            p = P.snapshot(since)
+            keys, cursor, more, lost = P.changes(since, 200)
+        p.pop("finished"), p.pop("lost")
+        # seq: where the next call continues (only as far as returned); more: call again now;
+        # lost: changes were dropped before this page asked, so it reloads what it shows
+        return {**p, "seq": cursor, "epoch": P.epoch, "more": more, "lost": lost,
+                "running": _running_out(cfg), "media": _media_by_key(db(), keys)}
+
+    @app.post("/api/media/state")
+    def media_state(body: dict = Body(...)):
+        """Current state of the given media (the page reloads what it shows after `lost`)."""
+        keys = list(dict.fromkeys(str(k) for k in (body.get("keys") or [])))[:500]
+        return {"media": _media_by_key(db(), keys)}
+
+    @app.post("/api/media/sizes")
+    def media_sizes(body: dict = Body(...)):
+        """Sizes of media not downloaded yet (one free HEAD request to X's CDN each, then kept)."""
+        keys = list(dict.fromkeys(str(k) for k in (body.get("keys") or [])))[:60]
+        return {"sizes": media.probe_sizes(cfg, db(), keys)}
+
     @app.post("/api/media/download")
     def media_force_many(body: dict = Body(...)):
         """Download several media items (e.g. all of one post) regardless of size limit / policy."""
@@ -673,7 +729,7 @@ def create_app(cfg) -> FastAPI:
             "spent_total": round(sp["total"], 4), "spent_today": round(sp["today"], 4),
             "spent_month": round(sp["month"], 4),
             "budget": cfg["budget"], "halted": get_meta(conn, "halted"),
-            "running": jobs.running(cfg),
+            "running": _running_out(cfg),
             "last_daily": _row(r) if (r := conn.execute(
                 "SELECT * FROM job_runs WHERE job_key='daily' ORDER BY id DESC LIMIT 1").fetchone()) else None,
             "counts": {"tweets": q("SELECT COUNT(*) FROM tweets"), "bookmarks": q("SELECT COUNT(*) FROM bookmarks"),
@@ -800,6 +856,15 @@ def create_app(cfg) -> FastAPI:
             kw = {"user_id": body["user_id"]} if name == "user" else {}
             if name == "likes-fill" and body.get("limit"):
                 kw["fill_limit"] = int(body["limit"])
+            if name == "daily" and isinstance(body.get("parts"), list):
+                # the parts the user saw in the preview and accepted: if what is due changed in
+                # between (the day turned over, another run finished), ask again
+                parts = [str(x) for x in body["parts"] if str(x) in jobs.PARTS]
+                c_ = db()
+                settings.apply(cfg, c_)
+                if sorted(parts) != sorted(jobs.daily_parts(cfg, c_)):
+                    raise HTTPException(409, "plan_changed: 要同步的内容和刚才预估的不一样了，请重新确认")
+                kw["parts"] = parts
             jobs.run_in_background(cfg, name, **kw)
         except RuntimeError as e:
             raise HTTPException(409, str(e))
@@ -880,8 +945,29 @@ def create_app(cfg) -> FastAPI:
 
     @app.get("/api/jobs")
     def job_list(limit: int = 30):
-        rows = db().execute("SELECT * FROM job_runs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-        return {"running": jobs.running(cfg), "runs": [_row(r) for r in rows]}
+        conn = db()
+        rows = conn.execute("SELECT * FROM job_runs ORDER BY id DESC LIMIT ?", (min(limit, 200),)).fetchall()
+        # names for the folder and account ids in the summaries, so the page can say what changed
+        fids, uids = set(), set()
+        for r in rows:
+            try:
+                sm = json.loads(r["summary_json"] or "{}")
+            except ValueError:
+                continue
+            if isinstance(sm.get("folders"), dict):
+                fids.update(sm["folders"])
+            if isinstance(sm.get("users"), dict):
+                uids.update(sm["users"])
+        q = lambda ids: ",".join("?" * len(ids))   # noqa: E731
+        folders = {r_[0]: r_[1] for r_ in conn.execute(
+            f"SELECT folder_id, name FROM x_folders WHERE folder_id IN ({q(fids)})", list(fids))} if fids else {}
+        users = {r_[0]: r_[1] for r_ in conn.execute(
+            f"SELECT user_id, username FROM users WHERE user_id IN ({q(uids)})", list(uids))} if uids else {}
+        parts = {p_: {"on": jobs.part_on(cfg, p_), "every": jobs.part_every(cfg, p_),
+                      "last_run": jobs.part_last_run(conn, p_), "due": jobs.part_due(cfg, conn, p_)}
+                 for p_ in jobs.PARTS}
+        return {"running": jobs.running(cfg), "runs": [_row(r) for r in rows],
+                "names": {"folders": folders, "users": users}, "parts": parts}
 
     @app.get("/api/costs")
     def costs():

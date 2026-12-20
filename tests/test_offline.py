@@ -1342,7 +1342,7 @@ check("N4 nothing left to queue -> 404", lan.post("/api/media/download", json={"
 # ---- N5 a forced download queued while a media run is going is taken in the same run ------
 real_fetch = media._fetch
 queued_mid = []
-def fetch_and_queue(http, url, dest, cap=0):
+def fetch_and_queue(http, url, dest, cap=0, progress=None):
     if not queued_mid:
         conn.execute("UPDATE media SET download_status='pending', skip_reason='forced' WHERE media_key='ky2'")
         queued_mid.append(1)
@@ -2527,6 +2527,343 @@ check("FP20 all folders skipped: free only when new folders are skipped too", fr
 check("FP21 a manual save without any link previews as free", not impact.preview(cfg, fp_db, {"action:manual": "hi"})["costs_money"]
       and impact.preview(cfg, fp_db, {"action:manual": ",123456789,987654321"})["costs_money"])
 fp_db.close()
+
+
+# ---- M1 media only from X's CDN; live progress; sizes of media not downloaded -------------
+check("M1 CDN addresses pass, others do not",
+      media.cdn_url_ok("https://pbs.twimg.com/media/a.jpg?name=orig") and media.cdn_url_ok("https://video.twimg.com/a.mp4")
+      and not any(media.cdn_url_ok(u) for u in ("http://pbs.twimg.com/a.jpg", "https://192.168.1.1/a.jpg",
+                                                  "https://twimg.com.evil.example/a.jpg", "https://u:p@pbs.twimg.com/a.jpg", None, "")))
+hits = []
+def m1_transport(req):
+    hits.append(str(req.url))
+    if req.url.host == "video.twimg.com":
+        return httpx.Response(302, headers={"location": "http://192.168.1.1/admin"})
+    return httpx.Response(200, content=b"x")
+try:
+    media._fetch(httpx.Client(transport=httpx.MockTransport(m1_transport)), "http://127.0.0.1:8765/api/status", TMP / "m1")
+    check("M1 a non-CDN address is refused before any request", False)
+except media.BadHost:
+    check("M1 a non-CDN address is refused before any request", hits == [], hits)
+try:
+    with media.cdn_client(cfg, transport=httpx.MockTransport(m1_transport)) as c_:
+        media._fetch(c_, "https://video.twimg.com/r.mp4", TMP / "m1")
+    check("M1 a redirect off the CDN is not followed", False)
+except media.BadHost:
+    check("M1 a redirect off the CDN is not followed", hits == ["https://video.twimg.com/r.mp4"], hits)
+
+with tx(conn):
+    conn.execute("INSERT INTO tweets(tweet_id,author_id,text,created_at,raw_json,first_seen_at) VALUES('97601','1','m','2026-11-05T00:00:00.000Z','{}','x')")
+    conn.execute("INSERT INTO tweet_sources(tweet_id,source,first_seen_at) VALUES('97601','manual','x')")
+    conn.execute("INSERT INTO media(media_key,type,remote_url,download_status) VALUES('km_bad','photo','http://10.0.0.7/x.jpg','pending')")
+    conn.execute("INSERT INTO media(media_key,type,remote_url,download_status) VALUES('km_ok','photo','https://pbs.twimg.com/media/m1.png?name=orig','pending')")
+    conn.execute("INSERT INTO tweet_media VALUES('97601','km_bad',0)")
+    conn.execute("INSERT INTO tweet_media VALUES('97601','km_ok',1)")
+conn.execute("UPDATE media SET download_status='done' WHERE media_key NOT IN ('km_bad','km_ok') AND download_status<>'done'")
+seen_progress = []
+def m1_png(req):
+    hits.append(str(req.url))
+    return httpx.Response(200, content=PNG, headers={"content-length": str(len(PNG))})
+orig_adv = media.PROGRESS.advance
+media.PROGRESS.advance = lambda k, got, total: (seen_progress.append((k, got, total, media.PROGRESS.snapshot()["total"])), orig_adv(k, got, total))[1]
+hits.clear()
+media.httpx.Client = lambda *a, **k: orig_client(transport=httpx.MockTransport(m1_png))
+seq0 = media.PROGRESS.seq
+media.run_media(conn, cfg, echo=lambda *_: None)
+media.httpx.Client = orig_client
+media.PROGRESS.advance = orig_adv
+st_m1 = dict(conn.execute("SELECT media_key, download_status FROM media WHERE media_key IN ('km_bad','km_ok')").fetchall())
+check("M1 media with a non-CDN address: never requested, marked unsupported (no retries)",
+      st_m1 == {"km_bad": "unsupported", "km_ok": "done"} and not any("10.0.0.7" in h for h in hits), (st_m1, hits))
+check("M1 progress reported bytes as they arrived, total = files to download",
+      ("km_ok", len(PNG), len(PNG), 2) in seen_progress, seen_progress)
+snap = media.PROGRESS.snapshot(seq0)
+check("M1 after the run: not active, both changes listed for the page",
+      not snap["active"] and set(snap["finished"]) == {"km_bad", "km_ok"} and snap["items"] == [], snap)
+r_ = lan.get(f"/api/media/progress?since={seq0}&epoch={media.PROGRESS.epoch}")
+check("M1 progress endpoint returns the changed media rows",
+      r_.status_code == 200 and r_.json()["media"]["km_ok"]["status"] == "done" and r_.json()["seq"] == media.PROGRESS.seq, r_.text[:300])
+
+with tx(conn):
+    conn.execute("INSERT INTO media(media_key,type,remote_url,download_status,skip_reason) VALUES('km_sz','video','https://video.twimg.com/s.mp4','skipped','policy')")
+    conn.execute("INSERT INTO media(media_key,type,remote_url,download_status,skip_reason) VALUES('km_sz2','video','https://10.0.0.7/s.mp4','skipped','policy')")
+heads = []
+def m1_head(req):
+    heads.append((req.method, str(req.url)))
+    return httpx.Response(200, headers={"content-length": "123456789"})
+media.httpx.Client = lambda *a, **k: orig_client(transport=httpx.MockTransport(m1_head))
+r_ = lan.post("/api/media/sizes", json={"keys": ["km_sz", "km_sz2", "km_ok", "nope"]})
+r2_ = lan.post("/api/media/sizes", json={"keys": ["km_sz"]})
+media.httpx.Client = orig_client
+check("M1 size of a media not downloaded: one HEAD to the CDN, then kept",
+      r_.json()["sizes"] == {"km_sz": 123456789} and r2_.json()["sizes"] == {"km_sz": 123456789}
+      and heads == [("HEAD", "https://video.twimg.com/s.mp4")]
+      and conn.execute("SELECT bytes FROM media WHERE media_key='km_sz'").fetchone()[0] == 123456789, (r_.text, heads))
+
+
+# ---- M2 a download asked for mid-run is taken even if the run passed it over by policy -----
+with tx(conn):
+    conn.execute("INSERT INTO tweets(tweet_id,author_id,text,created_at,raw_json,first_seen_at) VALUES('97602','1','m','2026-11-06T00:00:00.000Z','{}','x')")
+    conn.execute("INSERT INTO tweet_sources(tweet_id,source,first_seen_at) VALUES('97602','bookmark','x')")   # unfiled: skip
+    conn.execute("INSERT INTO media(media_key,type,remote_url,download_status,skip_reason) VALUES('km_late','photo','https://pbs.twimg.com/media/late.png','skipped','policy')")
+    conn.execute("INSERT INTO media(media_key,type,remote_url,download_status) VALUES('km_first','photo','https://pbs.twimg.com/media/first.png','pending')")
+    conn.execute("INSERT INTO tweet_media VALUES('97602','km_late',0)")
+    conn.execute("INSERT INTO tweet_media VALUES('97601','km_first',2)")
+asked = []
+def m2_png(req):
+    asked.append(req.url.path)
+    if req.url.path.endswith("first.png") and len(asked) == 1:   # the user forces km_late meanwhile
+        conn.execute("UPDATE media SET download_status='pending', skip_reason='forced', attempts=0 WHERE media_key='km_late'")
+    return httpx.Response(200, content=PNG)
+media.httpx.Client = lambda *a, **k: orig_client(transport=httpx.MockTransport(m2_png))
+cfg.raw["folders"]["unfiled_policy"] = "skip"
+media.run_media(conn, cfg, echo=lambda *_: None)
+media.httpx.Client = orig_client
+check("M2 forced after the run passed it over (policy skip): downloaded in the same run",
+      conn.execute("SELECT download_status FROM media WHERE media_key='km_late'").fetchone()[0] == "done"
+      and "/media/late.png" in asked, asked)
+
+
+# ---- M3 review: forced while its size is checked; NULL skip_reason; progress cursor --------
+with tx(conn):
+    conn.execute("INSERT INTO tweets(tweet_id,author_id,text,created_at,raw_json,first_seen_at) VALUES('97603','1','m','2026-11-07T00:00:00.000Z','{}','x')")
+    conn.execute("INSERT INTO tweet_sources(tweet_id,source,first_seen_at) VALUES('97603','manual','x')")    # download
+    conn.execute("INSERT INTO media(media_key,type,remote_url,download_status) VALUES('km_race','video','https://video.twimg.com/race.mp4','pending')")
+    conn.execute("INSERT INTO tweet_media VALUES('97603','km_race',0)")
+reqs = []
+def m3_cdn(req):
+    reqs.append(req.method)
+    if req.method == "HEAD":     # the user clicks "download" while the size is being checked
+        conn.execute("UPDATE media SET download_status='pending', skip_reason='forced', attempts=0 WHERE media_key='km_race'")
+        return httpx.Response(200, headers={"content-length": str(500 << 20)})
+    return httpx.Response(200, content=b"v" * 1000)
+media.httpx.Client = lambda *a, **k: orig_client(transport=httpx.MockTransport(m3_cdn))
+cfg.raw["media"]["max_video_mb"] = 20
+media.run_media(conn, cfg, echo=lambda *_: None)
+media.httpx.Client = orig_client
+st3 = conn.execute("SELECT download_status, skip_reason FROM media WHERE media_key='km_race'").fetchone()
+check("M3 forced while its size was checked: not put back to 'too large', downloaded in the same run",
+      tuple(st3) == ("done", None) and reqs == ["HEAD", "GET"], (tuple(st3), reqs))
+
+with tx(conn):
+    conn.execute("INSERT INTO tweets(tweet_id,author_id,text,created_at,raw_json,first_seen_at) VALUES('97604','1','m','2026-11-08T00:00:00.000Z','{}','x')")
+    conn.execute("INSERT INTO tweet_sources(tweet_id,source,first_seen_at) VALUES('97604','bookmark','x')")   # unfiled: skip
+    conn.execute("INSERT INTO media(media_key,type,remote_url,download_status) VALUES('km_new','photo','https://pbs.twimg.com/n.png','pending')")
+    conn.execute("INSERT INTO tweet_media VALUES('97604','km_new',0)")
+media.run_media(conn, cfg, echo=lambda *_: None)
+check("M3 new media (skip_reason NULL) skipped by policy is written as skipped",
+      tuple(conn.execute("SELECT download_status, skip_reason FROM media WHERE media_key='km_new'").fetchone()) == ("skipped", "policy"))
+
+base = media.PROGRESS.seq
+for _ in range(201):
+    media.PROGRESS.changed("km_new")
+media.PROGRESS.changed("km_race")         # the 202nd change, after the page's 200
+ep_ = media.PROGRESS.epoch
+r1 = lan.get(f"/api/media/progress?since={base}&epoch={ep_}").json()
+r2 = lan.get(f"/api/media/progress?since={r1['seq']}&epoch={r1['epoch']}").json()
+check("M3 more than 200 changes: cursor stops at what was returned, the rest comes next",
+      r1["more"] and r1["seq"] == base + 200 and list(r1["media"]) == ["km_new"]
+      and not r2["more"] and set(r2["media"]) == {"km_new", "km_race"} and r2["seq"] == media.PROGRESS.seq, (r1["seq"], r2))
+for _ in range(600):
+    media.PROGRESS.changed("km_new")
+r3 = lan.get(f"/api/media/progress?since={base}&epoch={ep_}").json()
+st_ = lan.post("/api/media/state", json={"keys": ["km_race"]}).json()
+check("M3 changes dropped before the page asked: reported as lost; state can be reloaded",
+      r3["lost"] and st_["media"]["km_race"]["status"] == "done", (r3["lost"], st_))
+
+
+# ---- T1 folder check interval: whole days, at least daily ---------------------------------
+r_bad = settings.save(conn, {"folders.check_every_days": 0.5})
+r_ok = settings.save(conn, {"folders.check_every_days": 3})
+check("TS1 folder interval: half a day refused (the daily run checks it), whole days saved",
+      "errors" in r_bad and r_ok.get("saved") == {"folders.check_every_days": 3}, (r_bad, r_ok))
+from xbackup.jobs import folders_due  # noqa: E402
+conn.execute("""INSERT INTO sync_state(job_key,last_run_at) VALUES('folders',?)
+                ON CONFLICT(job_key) DO UPDATE SET last_run_at=excluded.last_run_at""",
+             (datetime.now(timezone.utc).isoformat(),))
+cfg.raw["folders"]["check_every_days"] = 0.5      # stored by an older version
+check("TS1 an older half-day value counts as daily",
+      not folders_due(cfg, conn) and jobs_mod.part_every(cfg, "folders") == 1)
+
+
+# ---- P1 daily run: each part has its own switch and interval; every run is in the history ---
+import copy  # noqa: E402
+import xbackup.owned as owned_mod  # noqa: E402
+calls_p = []
+fakes = {"sync_bookmarks": lambda cli_, c_, cfg_: calls_p.append("bookmarks") or {"new": 2},
+         "sync_folders": lambda cli_, c_, cfg_, only=None: calls_p.append("folders") or {},
+         "sync_all_users": lambda cli_, c_, cfg_: calls_p.append("watch") or {},
+         "run_media": lambda c_, cfg_, **k: calls_p.append("media") or {"done": 3, "dedup": 1}}
+saved_p = {k: getattr(jobs_mod, k) for k in fakes}
+saved_so, saved_bal, saved_raw = owned_mod.sync_owned, XClient.balance, copy.deepcopy(cfg.raw)
+for k, v in fakes.items():
+    setattr(jobs_mod, k, v)
+owned_mod.sync_owned = lambda cli_, c_, cfg_, kind: calls_p.append(kind) or {"new": 1}
+XClient.balance = lambda self, record=True: 100.0
+conn.execute("DELETE FROM sync_state WHERE job_key LIKE 'part:%' OR job_key='folders'")
+set_meta(conn, "halted", None)
+for part, on, every in (("bookmarks", True, 1), ("folders", True, 3), ("watch", True, 1), ("likes", False, 1), ("mine", True, 2)):
+    cfg.raw[part]["enabled"] = on
+    cfg.raw[part][jobs_mod.EVERY_KEY[part]] = every
+cfg.base = cfg.raw
+conn.execute("DELETE FROM settings")
+
+
+def daily_calls():
+    calls_p.clear()
+    jobs_mod.run(cfg, "daily")
+    return list(calls_p)
+
+
+first = daily_calls()
+check("P1 first run: every part that is on (likes is off), then media",
+      first == ["bookmarks", "folders", "watch", "mine", "media"], first)
+second = daily_calls()
+check("P1 run again the same day: nothing is due, only media", second == ["media"], second)
+ago2 = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+conn.execute("UPDATE sync_state SET last_run_at=? WHERE job_key IN ('part:folders','part:mine')", (ago2,))
+third = daily_calls()
+check("P1 two days later: 'every 2 days' is due, 'every 3 days' is not", third == ["mine", "media"], third)
+last = conn.execute("SELECT summary_json FROM job_runs WHERE job_key='daily' ORDER BY id DESC").fetchone()[0]
+check("P1 the run's record says which parts ran and what media was downloaded",
+      json.loads(last)["parts"] == ["mine"] and json.loads(last)["media"] == {"done": 3, "dedup": 1}, last)
+calls_p.clear()
+jobs_mod.run(cfg, "folders")
+check("P1 the button runs a part even when it is not due, and counts as its last run",
+      calls_p == ["folders", "media"] and not jobs_mod.part_due(cfg, conn, "folders"), calls_p)
+calls_p.clear()
+jobs_mod.run(cfg, "media")
+row_m = conn.execute("SELECT status, est_cost_usd, summary_json FROM job_runs WHERE job_key='media' ORDER BY id DESC").fetchone()
+check("P1 a media-only run is in the run history too (free)",
+      row_m and row_m["status"] == "ok" and row_m["est_cost_usd"] == 0 and json.loads(row_m["summary_json"])["media"]["done"] == 3,
+      dict(row_m) if row_m else None)
+conn.execute("DELETE FROM sync_state WHERE job_key='part:folders'")
+conn.execute("""INSERT INTO sync_state(job_key,last_run_at) VALUES('folders',?)
+                ON CONFLICT(job_key) DO UPDATE SET last_run_at=excluded.last_run_at""", (datetime.now(timezone.utc).isoformat(),))
+check("P1 folders checked by an older version count as its last run", not jobs_mod.part_due(cfg, conn, "folders"))
+jr = lan.get("/api/jobs?limit=5").json()
+check("P1 jobs API: each part's switch, interval and whether it is due",
+      jr["parts"]["likes"] == {**jr["parts"]["likes"], "on": False} and jr["parts"]["mine"]["every"] == 2
+      and jr["parts"]["folders"]["due"] is False and "names" in jr, jr["parts"])
+bad = settings.save(conn, {"watch.every_days": 0})
+good = settings.save(conn, {"folders.enabled": False, "watch.every_days": 2})
+check("P1 settings: intervals are whole days from 1; part switches save",
+      "errors" in bad and good.get("saved") == {"folders.enabled": False, "watch.every_days": 2}, (bad, good))
+conn.execute("DELETE FROM settings")
+
+# ---- P2 review: nothing due -> no paid request; due by scheduling day; bookmark span; cursor ---
+import math  # noqa: E402
+from xbackup import impact as impact_mod  # noqa: E402
+from xbackup.ingest import stash as stash_p  # noqa: E402
+from xbackup.sync import auto_page_size as aps_p  # noqa: E402
+saved_rp = jobs_mod.replay_pending
+jobs_mod.replay_pending = lambda cli_, c_: calls_p.append("replay") or 0
+pid_p = stash_p(conn, {"data": [{"id": "98801", "author_id": "uP2x", "text": "q",
+                                 "referenced_tweets": [{"type": "quoted", "id": "98802"}]}]}, "bookmark")
+for part in jobs_mod.PARTS:
+    cfg.raw[part]["enabled"] = False
+off = daily_calls()
+pv_off = impact_mod.preview(cfg, conn, {"action:daily": True})
+row_off = conn.execute("SELECT job_key, est_cost_usd, summary_json FROM job_runs ORDER BY id DESC").fetchone()
+check("P2 every part off, a paid response left over: the daily run only downloads media (no paid request)",
+      off == ["media"] and row_off["job_key"] == "daily" and json.loads(row_off["summary_json"])["parts"] == [], (off, dict(row_off)))
+check("P2 ...and its preview says so, at $0", pv_off["once_usd"] == 0 and "不调用" in pv_off["items"][0]["detail"], pv_off)
+cfg.raw["mine"]["enabled"] = True
+conn.execute("DELETE FROM sync_state WHERE job_key='part:mine'")
+pv_on = impact_mod.preview(cfg, conn, {"action:daily": True})
+rec = [i for i in pv_on["items"] if i["label"] == "先补完上次中断的同步"]
+check("P2 a part is due: the preview lists finishing the left-over response, with its lookups' cost",
+      len(rec) == 1 and rec[0]["once_usd"] > 0 and "1 条引用" in rec[0]["detail"] and "1 个作者" in rec[0]["detail"], pv_on["items"])
+on_ = daily_calls()
+check("P2 ...and the run does finish it first", on_[:2] == ["replay", "mine"], on_)
+conn.execute("DELETE FROM pending_payloads WHERE id=?", (pid_p,))
+jobs_mod.replay_pending = saved_rp
+
+cfg.raw.setdefault("schedule", {})["daily_time"] = "06:00"
+cfg.raw["mine"]["every_days"] = 1
+
+
+def due_at(last_local, now_local, every=1):
+    cfg.raw["mine"]["every_days"] = every
+    conn.execute("""INSERT INTO sync_state(job_key,last_run_at) VALUES('part:mine',?)
+                    ON CONFLICT(job_key) DO UPDATE SET last_run_at=excluded.last_run_at""",
+                 (last_local.astimezone().astimezone(timezone.utc).isoformat(),))
+    return jobs_mod.part_due(cfg, conn, "mine", now_local)
+
+
+d0 = datetime(2026, 12, 20, 6, 0)
+check("P2 daily: finished yesterday 08:00, today's 06:00 run is due", due_at(d0 - timedelta(hours=22), d0))
+check("P2 daily: ran by hand today at 05:00 (before the schedule): today's run is still due",
+      due_at(d0 - timedelta(hours=1), d0))
+check("P2 daily: ran today at 10:00, not due again until tomorrow's run",
+      not due_at(d0 + timedelta(hours=4), d0 + timedelta(hours=14)) and due_at(d0 + timedelta(hours=4), d0 + timedelta(days=1)))
+check("P2 every 2 days: yesterday's late run is not due today, due the day after",
+      not due_at(d0 - timedelta(hours=22), d0, 2) and due_at(d0 - timedelta(hours=22), d0 + timedelta(days=1), 2))
+cfg.raw["mine"]["every_days"] = 1
+
+set_meta(conn, "bookmarks_backfill_done", 1)
+conn.execute("""INSERT INTO sync_state(job_key,last_run_at) VALUES('bookmarks',?)
+                ON CONFLICT(job_key) DO UPDATE SET last_run_at=excluded.last_run_at""",
+             ((datetime.now(timezone.utc) - timedelta(days=7)).isoformat(),))
+cur_p = settings.current(cfg)
+stop_p = cur_p["bookmarks.stop_after_known"]
+rate_p = impact_mod._new_bookmarks_per_day(conn)
+pv_b = next(i for i in impact_mod.preview(cfg, conn, {"action:bookmarks": True})["items"]
+            if i["label"] == "同步全部书签（一次）")
+want_b = impact_mod._bookmark_items_per_run(rate_p * 7, cur_p["bookmarks.first_page_size"] or aps_p(conn, stop_p), stop_p)
+one_day = impact_mod._bookmark_items_per_run(rate_p, math.ceil(rate_p * 1.15) + stop_p, stop_p)
+check("P2 bookmarks a week after the last sync: the preview uses the run's own span and first page",
+      f"约读 {want_b} 条" in pv_b["detail"] and "7 天" in pv_b["detail"] and want_b > one_day, (pv_b, want_b, one_day))
+
+P_ = media.PROGRESS
+P_.changed("km_race")
+r_old = lan.get("/api/media/progress?since=51&epoch=beforerestart").json()
+check("P2 progress cursor from before a restart: the page is told to reload, and continues from this process's position",
+      r_old["lost"] and r_old["epoch"] == P_.epoch and r_old["seq"] == P_.seq and not r_old["more"],
+      {k: r_old[k] for k in ("lost", "seq", "epoch")})
+r_ahead = lan.get(f"/api/media/progress?since={P_.seq + 50}&epoch={P_.epoch}").json()
+check("P2 a cursor ahead of this process's count is treated the same", r_ahead["lost"], r_ahead["seq"])
+
+# ---- P3 second review: the run keeps to the plan the user accepted; resume pass; cursor 0 ---
+for part in jobs_mod.PARTS:
+    cfg.raw[part]["enabled"] = False
+pv_r = lan.post("/api/preview", json={"changes": {"action:daily": True}}).json()
+cfg.raw["mine"]["enabled"] = True                    # the day turns over: mine becomes due
+conn.execute("DELETE FROM sync_state WHERE job_key='part:mine'")
+started_r = []
+saved_rib = jobs_mod.run_in_background
+jobs_mod.run_in_background = lambda cfg_, name, **kw: started_r.append((name, kw))
+r_chg = lan.post("/api/jobs/daily", json={"parts": pv_r["plan"]["daily"]})
+pv_r2 = lan.post("/api/preview", json={"changes": {"action:daily": True}}).json()
+r_ok = lan.post("/api/jobs/daily", json={"parts": pv_r2["plan"]["daily"]})
+r_plain = lan.post("/api/jobs/daily", json={})
+jobs_mod.run_in_background = saved_rib
+check("P3 accepted a $0 plan, then a part became due: not started, asked to confirm again",
+      pv_r["plan"] == {"daily": []} and r_chg.status_code == 409 and "plan_changed" in r_chg.text, (pv_r.get("plan"), r_chg.text))
+check("P3 confirmed again: started with exactly the accepted parts; the scheduler's run carries none",
+      r_ok.status_code == 200 and started_r == [("daily", {"parts": ["mine"]}), ("daily", {})], started_r)
+only_media = (calls_p.clear(), jobs_mod.run(cfg, "daily", parts=[]), list(calls_p))[2]
+check("P3 a run given the accepted plan [] does not start what became due meanwhile", only_media == ["media"], only_media)
+
+set_meta(conn, "bookmarks_inc_resume", json.dumps({"token": "t1", "next_seq": 5, "streak": 0}))
+pv_res = impact_mod.preview(cfg, conn, {"action:bookmarks": True})["items"]
+unit_b = impact_mod._unit(cfg, conn)["bookmark"]
+check("P3 an interrupted bookmark sync: the preview counts the resume page (and says more may follow)",
+      len(pv_res) == 2 and pv_res[0]["label"] == "先接着读上次中断的书签"
+      and abs(pv_res[0]["once_usd"] - round(100 * unit_b, 3)) < 0.001 and "可能比这多" in pv_res[0]["detail"], pv_res)
+set_meta(conn, "bookmarks_inc_resume", None)
+
+r_zero = lan.get("/api/media/progress?since=0&epoch=beforerestart").json()
+r_first = lan.get("/api/media/progress?since=0&epoch=").json()
+check("P3 cursor 0 from before a restart: reload too; a page's very first poll is not a restart",
+      r_zero["lost"] and r_zero["seq"] == media.PROGRESS.seq
+      and r_first["lost"] == media.PROGRESS.changes(0, 200)[3] and r_first["more"] == media.PROGRESS.changes(0, 200)[2],
+      (r_zero["lost"], r_first["lost"]))
+
+for k, v in saved_p.items():
+    setattr(jobs_mod, k, v)
+owned_mod.sync_owned, XClient.balance = saved_so, saved_bal
+cfg.raw = cfg.base = saved_raw
 
 print()
 failed = [n for n, ok in results if not ok]

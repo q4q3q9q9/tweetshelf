@@ -28,21 +28,25 @@ budget:
 
 bookmarks:
   enabled: false             # sync ALL bookmarks (newest 800 on first run). Off = only chosen folders
+  every_days: 1              # whole days between runs (each part of the daily run has its own switch and interval)
   first_page_size: 0         # incremental first page; 0 = auto (expected new bookmarks + stop_after_known)
   backfill_page_size: 100    # used while the bookmark table is empty
   stop_after_known: 3        # consecutive known bookmarks => stop paging
 
 likes:
   enabled: false             # sync the posts you liked (your own likes only: X keeps everyone's likes private)
+  every_days: 1
   media_policy: skip         # images/videos of liked posts: download | text_only | skip
 
 mine:
   enabled: false             # sync the posts you write (retweets excluded)
+  every_days: 1
 
 folders:
+  enabled: true              # check the X bookmark folders in the daily run
   default_policy: skip       # newly discovered X folders: download | text_only | skip (opt-in)
   unfiled_policy: skip       # media of bookmarks that are in no X folder (only matters when bookmarks.enabled)
-  check_every_days: 1        # reading a folder's list is free; only posts not stored yet cost money
+  check_every_days: 1        # whole days, checked by the daily run; reading a list is free, only new posts cost
   confirm_above: 100         # one check fetches at most this many new posts (all folders together); a folder
                              # that does not fit waits until you confirm its estimated cost (web page,
                              # or `xb folder-fetch`)
@@ -54,9 +58,13 @@ media:
 
 schedule:
   enabled: true
-  daily_time: "06:00"        # local time (TZ env var), runs bookmarks -> folders -> accounts -> media
+  daily_time: "06:00"        # local time (TZ env var); runs the parts that are on and due:
+                             # bookmarks -> folders -> accounts -> likes -> my posts -> media
 
-watch:                       # defaults for the "add account" form
+watch:
+  enabled: true              # fetch new posts of the watched accounts in the daily run
+  every_days: 1
+  # defaults for the "add account" form
   default_backfill: now      # now | count | months | all | all-max
   default_value: 50
   default_retweets: false

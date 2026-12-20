@@ -96,8 +96,11 @@
       <a href="#users" aria-current="${r.page === "users" || r.page === "user"}"><span class="ico">☺</span>推主</a>
       <a href="#${st.connected === false ? "setup" : "tasks"}" aria-current="${r.page === "tasks" || r.page === "costs" || r.page === "setup"}"><span class="ico">⟳</span>任务</a>`;
     document.getElementById("topbal").innerHTML = `余额 <b>${money(st.balance)}</b>`;
-    document.getElementById("runchip").innerHTML = st.running ? `<span class="running"><span class="spin"></span>${esc(jobName(st.running.name))}${st.running.step ? " · " + esc(stepName(st.running.step)) : ""}</span>` : "";
+    document.getElementById("runchip").innerHTML = runchipHtml(st.running);
   }
+  // top-right: the running job, and while media downloads, how many files of how many
+  const runchipHtml = r => r ? `<span class="running"><span class="spin"></span>${esc(jobName(r.name))}${r.step ? " · " + esc(stepName(r.step)) : ""}${r.media?.total
+    ? ` <span class="mono">${r.media.done}/${r.media.total}</span><span class="minibar" aria-hidden="true"><i style="width:${Math.round(100 * r.media.done / r.media.total)}%"></i></span>` : ""}</span>` : "";
   // ---- sidebar layout (stored on the server: same on every device)
   const SIDE = {
     all: ["◫", "全部"], bookmarks: ["★", "书签"], users: ["☺", "推主"], manual: ["⊕", "单独保存"], likes: ["♥", "喜欢"], mine: ["✎", "我的推文"],
@@ -168,6 +171,7 @@
     try {
       const [st, fo, tg] = await Promise.all([api("/api/status"), api("/api/folders"), api("/api/tags")]);
       const wasRunning = S.status?.running; S.status = st; S.folders = fo.folders; S.foldersMeta = fo; S.tags = tg; renderSide();
+      if (st.running?.step === "media" || (wasRunning && !st.running)) kickMedia();
       if (wasRunning && !st.running) { toast("任务完成"); if (S.route.page === "tasks") renderTasks(); if (S.route.page === "follow") renderFollow(); }
     } catch {}
   }
@@ -215,6 +219,26 @@
   const clampCls = t => t.length > LONG ? "ctext long" : "ctext full";
   const big = m => m.status === "skipped" && m.skip === "too_large";
   const dur = ms => ms ? `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}` : "";
+  // ---- media state on cards: downloaded or not, how big, a download button, live progress
+  const canDl = m => ["skipped", "failed"].includes(m.status) || (m.status === "pending" && m.skip !== "forced");
+  const queuedDl = m => m.status === "pending" && m.skip === "forced";
+  const sizeTxt = m => m.bytes ? (m.bytes_min ? "≥ " : "") + mb(m.bytes) : "";
+  function mstate(m) {
+    const [label, cls] = m.status === "done" ? ["已下载", "ok"] : queuedDl(m) ? ["排队下载", "q"] : m.status === "pending" ? ["等待下载", "q"]
+      : big(m) ? ["过大未下载", "warn"] : m.status === "skipped" ? ["未下载", "warn"] : m.status === "failed" ? ["下载失败", "bad"]
+      : m.status === "gone" ? ["X 上已删除", "bad"] : ["无法下载", "bad"];
+    const sz = sizeTxt(m);
+    return { label: label + (sz ? " · " + sz : ""), cls };
+  }
+  // one chip for a list of media (a grid card shows the post's first one): the first one not
+  // downloaded decides the label; the button downloads every one of them that can be
+  function mchip(list, showDone) {
+    const m = list.find(x => x.status !== "done") || list[0];
+    if (!m || (m.status === "done" && !showDone)) return "";
+    const st = mstate(m), todo = list.filter(canDl);
+    return `<span class="mchip ${st.cls}" data-mk="${esc(list.map(x => x.key).join(" "))}"><span class="mlabel">${esc(st.label)}</span>${todo.length
+      ? `<button class="mdl" data-forcekeys="${esc(todo.map(x => x.key).join(" "))}" title="从 X 的图片服务器下载，不花 API 钱">下载${todo.length > 1 ? " " + todo.length + " 个" : ""}</button>` : ""}<span class="mbar" hidden><i></i></span></span>`;
+  }
   // show "全文 ›" only on cards whose text is actually cut off
   const markOverflow = () => requestAnimationFrame(() => document.querySelectorAll("#cards.grid .card > .cbody > .ctext").forEach(p => {
     const more = p.nextElementSibling; if (more?.classList.contains("more")) more.hidden = p.scrollHeight <= p.clientHeight + 2; }));
@@ -246,19 +270,18 @@
         <p class="${clampCls(t.text)}">${esc(cardText(t.text))}</p><span class="more" hidden>全文 ›</span>
         ${quoteHtml(t.quoted)}${metaHtml(t)}${tagsHtml(t, false)}</div></article>`;
     const ratio = m.w && m.h ? `aspect-ratio:${m.w}/${Math.min(m.h, m.w * 2.2)}` : "aspect-ratio:4/5";
-    const missing = t.media.some(x => x.status !== "done");
     return `<article class="card" data-i="${i}" tabindex="0">
       <div class="thumb" style="${ratio}">${m.thumb ? `<img alt="${esc(m.alt || "")}" loading="lazy" src="${esc(thumbOf(m))}" style="height:100%;object-fit:cover">` : ""}
         ${t.bookmarked ? `<span class="star">★ 已收藏</span>` : ""}
         ${t.media.length > 1 ? `<span class="badge n">${t.media.length} 张</span>` : ""}
         ${m.type !== "photo" ? `<span class="badge play">▶</span>${m.duration_ms ? `<span class="badge dur">${dur(m.duration_ms)}</span>` : ""}` : ""}
-        ${missing ? `<span class="badge miss">${t.media.some(big) ? `过大未下载${t.media.find(big).bytes ? " · " + mb(t.media.find(big).bytes) : ""}` : m.status === "pending" ? "等待下载" : m.status === "skipped" ? "未下载" : "缺失"}</span>` : ""}</div>
+        ${mchip(t.media, m.type !== "photo")}</div>
       <div class="cbody">${t.text ? `<p class="${clampCls(t.text)}">${esc(cardText(t.text))}</p><span class="more" hidden>全文 ›</span>` : ""}${quoteHtml(t.quoted)}${metaHtml(t)}${tagsHtml(t, false)}</div></article>`;
   }
   function feedCard(t, i) {
     const n = t.media.length;
     const imgs = n ? `<div class="mgrid ${n === 1 ? "one" : ""}" data-i="${i}">${t.media.map((m, k) =>
-      `<div style="${n === 1 && m.w && m.h ? `aspect-ratio:${m.w}/${m.h};max-width:calc(72vh * ${(m.w / m.h).toFixed(4)})` : "aspect-ratio:1/1"}"><img alt="${esc(m.alt || "")}" loading="lazy" data-k="${k}" src="${esc(thumbOf(m) || "")}">${m.type !== "photo" ? `<span class="badge play">▶</span>` : ""}</div>`).join("")}</div>` : "";
+      `<div style="${n === 1 && m.w && m.h ? `aspect-ratio:${m.w}/${m.h};max-width:calc(72vh * ${(m.w / m.h).toFixed(4)})` : "aspect-ratio:1/1"}"><img alt="${esc(m.alt || "")}" loading="lazy" data-k="${k}" src="${esc(thumbOf(m) || "")}">${m.type !== "photo" ? `<span class="badge play">▶</span>` : ""}${mchip([m], m.type !== "photo")}</div>`).join("")}</div>` : "";
     const long = (t.text.match(/\n/g) || []).length > 12 || t.text.length > 700;
     return `<article class="card" data-fi="${i}">${imgs}<div class="cbody">
       ${metaHtml(t)}<p class="ctext ${long ? "clamp" : ""}">${esc(t.text)}</p>${long ? `<button class="linkish" data-expand>展开全文</button>` : ""}
@@ -304,7 +327,73 @@
       if (gridCols(box) !== M.n) layoutGrid(); else placeCards(box, items, S.items.length - items.length);
     } else box.insertAdjacentHTML("beforeend", cardsHtml(items, S.items.length - items.length));
     const tail = document.getElementById("tail"); if (tail) tail.innerHTML = tailHtml();
-    markOverflow();
+    markOverflow(); probeSizes();
+  }
+  function rerenderCard(i) {
+    const t = S.items[i], el = document.querySelector(`#cards article.card[data-i="${i}"], #cards article.card[data-fi="${i}"]`);
+    if (!t || !el) return;
+    const col = el.parentElement;
+    el.outerHTML = (el.dataset.fi != null ? feedCard : gridCard)(t, i);
+    if (col?.classList.contains("mcol")) { const c = [...col.parentElement.children].indexOf(col); if (c >= 0) M.h[c] = col.offsetHeight; }
+  }
+  // media rows that changed (key -> fields): update every post showing them, and the lightbox
+  function mediaChanged(map) {
+    const hit = new Set();
+    S.items.forEach((t, i) => { for (const m of [...t.media, ...(t.quoted?.media || [])]) if (map[m.key]) { Object.assign(m, map[m.key]); hit.add(i); } });
+    hit.forEach(rerenderCard);
+    if (S.lb && hit.has(S.lb.i)) renderLb();
+  }
+  function markQueued(keys) {
+    const ks = new Set(keys), map = {};
+    for (const t of S.items) for (const m of t.media) if (ks.has(m.key) && m.status !== "done") map[m.key] = { status: "pending", skip: "forced" };
+    mediaChanged(map);
+  }
+  // live download progress: a light in-memory poll, every second while something downloads
+  const MP = { since: 0, epoch: "", timer: null, busy: false, probed: new Set() };
+  function applyProgress(items) {
+    const live = new Map(items.map(x => [x.key, x]));
+    document.querySelectorAll("[data-mk]").forEach(el => {
+      const p = el.dataset.mk.split(" ").map(k => live.get(k)).find(Boolean); if (!p) return;
+      const bar = el.querySelector(".mbar"), lab = el.querySelector(".mlabel");
+      el.classList.add("dling"); el.querySelector(".mdl")?.remove();
+      if (bar) { bar.hidden = false; bar.classList.toggle("indet", !p.total); bar.firstElementChild.style.width = p.total ? Math.min(100, 100 * p.got / p.total).toFixed(1) + "%" : ""; }
+      if (lab) lab.textContent = `下载中 ${mb(p.got) || "0 KB"}${p.total ? " / " + mb(p.total) : ""}`;
+    });
+  }
+  async function pollMedia() {
+    if (MP.busy) return; MP.busy = true; clearTimeout(MP.timer); MP.timer = null;
+    let r;
+    try { r = await api(`/api/media/progress?since=${MP.since}&epoch=${MP.epoch}`); } catch { MP.busy = false; return; }
+    MP.busy = false; MP.since = r.seq; MP.epoch = r.epoch;
+    if (r.lost) await reloadMediaState();
+    if (Object.keys(r.media).length) mediaChanged(r.media);
+    applyProgress(r.items);
+    // only the chip: S.status stays with refreshStatus, which notices the job ending (toast,
+    // re-enabling the task page's buttons); when this poll sees the end first, it asks for that
+    document.getElementById("runchip").innerHTML = runchipHtml(r.running);
+    if (S.status?.running && !r.running) refreshStatus();
+    const waiting = S.items.some(t => t.media.some(queuedDl));
+    if (r.more) MP.timer = setTimeout(pollMedia, 0);
+    else if (r.active || (r.running && waiting)) MP.timer = setTimeout(pollMedia, document.hidden ? 4000 : 1000);
+  }
+  // changes were dropped before this page asked for them: read what it shows again
+  async function reloadMediaState() {
+    const keys = [...new Set(S.items.flatMap(t => [...t.media, ...(t.quoted?.media || [])].map(m => m.key)))];
+    for (let k = 0; k < keys.length; k += 500) {
+      try { mediaChanged((await api("/api/media/state", { method: "POST", body: { keys: keys.slice(k, k + 500) } })).media); } catch {}
+    }
+  }
+  const kickMedia = () => { if (!MP.timer && !MP.busy) pollMedia(); };
+  // sizes of media not downloaded yet: asked once per item (a free HEAD request on the server)
+  async function probeSizes() {
+    const keys = [];
+    for (const t of S.items) for (const m of [...t.media, ...(t.quoted?.media || [])])
+      if (!m.bytes && ["skipped", "failed", "pending"].includes(m.status) && !MP.probed.has(m.key)) { MP.probed.add(m.key); keys.push(m.key); }
+    for (let k = 0; k < keys.length; k += 60) {
+      let r; try { r = await api("/api/media/sizes", { method: "POST", body: { keys: keys.slice(k, k + 60) } }); } catch { continue; }
+      const map = {}; for (const [key, n] of Object.entries(r.sizes)) map[key] = { bytes: n };
+      if (Object.keys(map).length) mediaChanged(map);
+    }
   }
   const tailHtml = () => S.loading ? `<span class="muted">加载中…</span>` : S.done && S.items.length ? `<span class="muted">到底了 · 共 ${S.items.length} 条</span>` : "";
 
@@ -392,9 +481,9 @@
       <p class="help" style="margin:0">这里是你自己账号点过的喜欢。X 从 2024 年 6 月起把所有人的喜欢都设为私密，所以只能读你自己的，别人的读不到。
         在「抓取任务」里可以打开每天同步；更早的喜欢可以从 X 的数据导出压缩包免费导入。</p>
       ${c.likes_partial ? `<div class="row"><span class="muted" style="font-size:12px">${c.likes_partial} 条来自压缩包，只有文字（没有作者和图片）</span><span style="flex:1"></span><button class="tool" id="likes-fill">补全它们…</button></div>` : ""}
-      <div class="row"><a class="tool" href="#tasks" data-goto="owned" style="text-decoration:none">同步设置</a><a class="tool" href="#tasks" data-goto="import" style="text-decoration:none">导入压缩包</a></div></section>`;
+      <div class="row"><a class="tool" href="#tasks" data-goto="likes" style="text-decoration:none">同步设置</a><a class="tool" href="#tasks" data-goto="import" style="text-decoration:none">导入压缩包</a></div></section>`;
     return `<section class="panel" style="gap:8px"><p class="help" style="margin:0">你自己发的推文（不含转推）。在「抓取任务」里可以打开每天同步；以前的推文从 X 的数据导出压缩包导入最省钱（免费，图片视频也在包里）。</p>
-      <div class="row"><a class="tool" href="#tasks" data-goto="owned" style="text-decoration:none">同步设置</a><a class="tool" href="#tasks" data-goto="import" style="text-decoration:none">导入压缩包</a></div></section>`;
+      <div class="row"><a class="tool" href="#tasks" data-goto="mine" style="text-decoration:none">同步设置</a><a class="tool" href="#tasks" data-goto="import" style="text-decoration:none">导入压缩包</a></div></section>`;
   }
 
   function renderContent() {
@@ -412,7 +501,7 @@
       <div id="cards" class="${S.layout === "grid" ? "grid masonry" : "feed"}">${S.layout === "grid" ? "" : cardsHtml(S.items)}</div>${empty}
       <div id="tail" style="justify-self:center">${tailHtml()}</div></div>`;
     if (S.layout === "grid") layoutGrid();
-    markOverflow();
+    markOverflow(); probeSizes();
   }
 
 
@@ -584,9 +673,11 @@
 
   // ------------------------------------------------------------------ tasks page
   const T = { cand: null, est: null };
+  const WATCH_FOLD = 8;
+  const watchOpen = n => store.get("watchOpen", null) ?? n <= WATCH_FOLD;
   async function renderTasks() {
     const box = document.getElementById("content");
-    const [cfg, watch, jobs, fo, files] = await Promise.all([api("/api/settings"), api("/api/watch"), api("/api/jobs?limit=12"), api("/api/folders"), api("/api/import/files").catch(() => [])]);
+    const [cfg, watch, jobs, fo, files] = await Promise.all([api("/api/settings"), api("/api/watch"), api("/api/jobs?limit=1"), api("/api/folders"), api("/api/import/files").catch(() => [])]);
     IMP.files = files;
     S.settings = cfg;
     const st = S.status || {};
@@ -597,28 +688,39 @@
     const modes = [["now", "从现在开始（不回溯）"], ["count", "最近 N 条"], ["months", "最近 N 个月"], ["all", "全部 · 省钱（只翻最近一段）"], ["all-max", "全部 · 完整（全量搜索，只为要的付费）"]];
     const modeHelp = `省钱模式按时间线翻，X 只翻最近约 800 条动态（转推、回复也占名额）就停，爱回复、爱转推的人可能只剩几条原创。完整模式用 X 的全量搜索，一直能找到开号时，并且按每个推主的「转推 / 回复 / 引用」开关让 X 先过滤，不要的不收钱。`;
     const running = st.running;
+    const parts = jobs.parts || {};
+    const every = k => esc(Math.max(1, Math.round(cfg[k] || 1)));
+    // one part of the daily run: its own switch and interval, a button to run it now, when it last ran
+    const partRow = (part, everyKey, label, run, runLabel, save = "") => `<div class="row partrow">${chk(part + ".enabled", label)}
+      <label class="field inline"><span>每</span><input data-key="${everyKey}" type="number" min="1" max="60" step="1" value="${every(everyKey)}" aria-label="${label}：隔几天一次" style="width:4.5em"><span>天一次</span></label>
+      <button class="tool" data-run="${run}" ${running ? "disabled" : ""}>${runLabel}</button>
+      <span class="muted" style="font-size:12px">上次 ${ago(parts[part]?.last_run)}</span>${save ? `<button class="tool primary partsave" data-save="${save}">保存</button>` : ""}</div>`;
+    const PART_UI = [["bookmarks", "全部书签", "bookmarks"], ["folders", "书签文件夹", "folders"], ["watch", "推主", "watch"], ["likes", "喜欢", "likes"], ["mine", "我的推文", "mine"]];
+    const auto = cfg["schedule.enabled"];
+    const chip = ([part, label, jump]) => { const p = parts[part] || {};
+      const state = !p.on ? "关" : p.every === 1 ? "每天" : `每 ${p.every} 天`;
+      return `<button class="partchip ${p.on ? "on" : "off"}" data-jump="${jump}" title="去设置「${label}」"><b>${label}</b><span>${state}${p.on && !p.due ? " · 今天不到期" : ""}</span></button>`; };
     box.innerHTML = `<div class="panels">
       ${tokenBanner()}
       ${st.halted ? `<div class="banner">抓取已暂停：${esc(st.halted)} <button class="tool" id="resume">调整上限后恢复抓取</button></div>` : ""}
 
       ${st.held?.posts ? `<div class="banner">文件夹里有 ${st.held.posts} 条还没存的推文在等你确认，全部抓取约 $${st.held.usd.toFixed(2)}。在下面的「X 书签文件夹」里决定抓不抓。</div>` : ""}
 
-      <section class="panel" data-panel="schedule"><h3>运行</h3>
-        <p class="help">每天到点自动按顺序跑：书签 → X 文件夹 → 推主 → 下载媒体。也可以手动立刻跑某一项。</p>
-        <div class="row">${chk("schedule.enabled", "每天自动同步")}<label class="field" style="grid-template-columns:auto auto;align-items:center;gap:8px"><span>时间</span><input data-key="schedule.daily_time" type="time" value="${esc(cfg["schedule.daily_time"])}"></label>
+      <section class="panel" data-panel="schedule" id="p-schedule"><h3>运行</h3>
+        <p class="help">总开关打开后，每天到点按顺序跑下面打开了、并且到了间隔的部分，最后下载媒体。每一项的开关和频率在它自己的设置里，点下面的标签可以跳过去。</p>
+        <div class="row">${chk("schedule.enabled", "每天自动同步")}<label class="field inline"><span>时间</span><input data-key="schedule.daily_time" type="time" value="${esc(cfg["schedule.daily_time"])}"></label>
           <button class="tool primary" data-save="schedule">保存</button></div>
-        <div class="row">${[["daily", "立即全部同步"], ["bookmarks", "同步全部书签"], ["folders", "只检查文件夹"], ["users", "只抓推主"], ["likes", "同步喜欢"], ["mine", "同步我的推文"], ["media", "只下载媒体"]].map(([k, t]) => `<button class="tool" data-run="${k}" ${running ? "disabled" : ""}>${t}</button>`).join("")}
-          ${running ? `<span class="running"><span class="spin"></span>正在运行：${esc(jobName(running.name))}</span>` : ""}</div>
-        <div class="tablewrap"><table><thead><tr><th>开始</th><th>任务</th><th>结果</th><th class="num">估算花费</th><th class="num">余额</th><th>备注</th></tr></thead><tbody>
-          ${jobs.runs.map(r => `<tr><td class="mono">${full(r.started_at)}</td><td>${esc(jobName(r.job_key) || r.job_key)}</td>
-            <td>${r.status === "ok" ? `<span class="pill ok">完成</span>` : r.status === "running" ? `<span class="pill dim">运行中</span>` : `<span class="pill bad">${r.status === "halted" ? "被闸门停止" : "出错"}</span>`}</td>
-            <td class="num">${money3(r.est_cost_usd)}</td><td class="num">${money(r.balance_after)}</td><td class="wrap muted" style="font-size:12px">${esc(r.error || summarize(r.summary_json))}</td></tr>`).join("") || `<tr><td colspan="6" class="muted">还没有运行记录</td></tr>`}
-        </tbody></table></div></section>
+        <div class="parts ${auto ? "" : "paused"}">${PART_UI.map(chip).join("")}<button class="partchip on" data-jump="adv" title="去设置媒体"><b>下载媒体</b><span>每次同步后</span></button></div>
+        ${auto ? "" : `<p class="help" style="margin:0">总开关关着：上面这些都不会自动运行，只能手动。</p>`}
+        <div class="row"><button class="tool" data-run="daily" ${running ? "disabled" : ""}>立即全部同步</button><button class="tool" data-run="media" ${running ? "disabled" : ""}>只下载媒体</button>
+          ${running ? `<span class="running"><span class="spin"></span>正在运行：${esc(jobName(running.name))}</span>` : ""}<span style="flex:1"></span><a class="linkish" href="#costs">运行记录和费用 ›</a></div></section>
 
-      <section class="panel"><h3>推主抓取</h3>
+      <section class="panel" data-panel="watch" id="p-watch"><h3>推主抓取</h3>
+        ${partRow("watch", "watch.every_days", "每日同步时抓推主的新推文", "users", "立即抓全部推主", "watch")}
         <p class="help">想从关注的人里挑？<a href="#follow">去关注列表勾选 ›</a>　也可以直接输入 @用户名、主页链接、推文链接或数字 ID。本地已经有的推主不花钱；没有的要查一次资料，约 $0.01。</p>
         <div class="row"><div class="field" style="flex:1 1 260px"><input id="w-target" placeholder="@用户名 / x.com/... / 数字 ID" aria-label="要添加的推主"></div><button class="tool" id="w-find">查找</button></div>
         <div id="w-cand">${T.cand ? candHtml(modes) : ""}</div>
+        ${watch.length ? `<details class="wlist" ${watchOpen(watch.length) ? "open" : ""}><summary>已添加 ${watch.length} 个推主${watch.some(w => !w.enabled) ? `<span class="muted">（${watch.filter(w => w.enabled).length} 个在抓）</span>` : ""}</summary>` : ""}
         ${watch.length ? `<div class="row wbulk"><span class="muted" style="font-size:12px" id="wb-count">勾选推主后批量修改回溯：</span>
           <select id="wb-mode" aria-label="新的回溯方式">${modes.map(([v, t]) => `<option value="${v}" ${(W.mode || "all-max") === v ? "selected" : ""}>${t}</option>`).join("")}</select>
           <input id="wb-value" type="number" min="1" value="${esc(W.value || 50)}" aria-label="条数或月数" style="width:6em" ${["count", "months"].includes(W.mode || "all-max") ? "" : "hidden"}>
@@ -632,42 +734,44 @@
             <td class="muted" style="font-size:12px;white-space:normal;min-width:150px;max-width:240px">${esc(modeLabel(w.backfill_mode, w.backfill_value))}${w.backfill_mode && w.backfill_mode !== "now" ? (w.backfill_done ? " ✓" : " · 待执行") : ""}${fewHint(w)}</td>
             <td class="num">${w.stored}</td><td class="muted" style="font-size:12px">${ago(w.last_run_at)}</td>
             <td><div class="row" style="flex-wrap:nowrap"><button class="tool" data-wrun ${running ? "disabled" : ""}>立即抓</button><button class="tool danger" data-wdel>移除</button></div></td></tr>`).join("") || `<tr><td colspan="10" class="muted">还没有添加推主</td></tr>`}
-        </tbody></table></div></section>
+        </tbody></table></div>${watch.length ? "</details>" : ""}</section>
 
-      <section class="panel" data-panel="bookmarks"><h3>书签</h3>
-        <p class="help">默认什么都不抓。打开下面的开关会同步你的全部书签（第一次最多 800 条，有花费，保存前会显示预估）；不打开的话，只抓下面你选了「下载 / 只存文字」的文件夹。</p>
-        <div class="row">${chk("bookmarks.enabled", "每天同步全部书签")}<button class="tool primary" data-save="bookmarks">保存</button></div></section>
-
-      <section class="panel" data-panel="owned" id="p-owned"><h3>喜欢与我的推文</h3>
-        <p class="help">都只能读你自己的账号：X 从 2024 年 6 月起把所有人的喜欢设为私密，别人的喜欢读不到。第一次同步会读 X 给得出的全部（有花费，保存前显示预估），之后每天只读新的。
-          更早的内容用下面的「导入 X 数据导出」免费导入，导入后同步只为新的付费。${(st.missing_scopes || []).includes("like.read") ? `<br><span class="warn-text">你的授权缺少 like.read，喜欢读不了：<a href="#setup">去重新授权</a></span>` : ""}</p>
-        <div class="row">${chk("likes.enabled", "每天同步我的喜欢")}${chk("mine.enabled", "每天同步我发的推文")}</div>
-        <div class="form">${sel("likes.media_policy", "喜欢里的图片和视频", pol)}</div>
-        <div class="row"><button class="tool primary" data-save="owned">保存</button></div></section>
-
-      ${importPanel()}
-
-      <section class="panel" data-panel="folders"><h3>X 书签文件夹</h3>
-        <p class="help">读文件夹清单免费，抓推文内容收费。一次检查里，所有文件夹合计最多自动抓下面设置的条数；放不下的文件夹先不抓，显示预计费用等你确认。上次检查：${ago(fo.last_check)}。<br>第一次会把每个文件夹的清单读到底，X 有频率限制，书签多时要等几十分钟；之后读到没有新内容的一页就停。也可以点「导入链接」粘贴推文链接，按这个文件夹的设置保存。</p>
+      <section class="panel" data-panel="bookmarks" id="p-bookmarks"><h3>书签</h3>
+        <p class="help">默认什么都不抓。两种方式可以单用，也可以一起用：<br>
+          <b>按 X 书签文件夹抓</b>：下面每个文件夹选「下载」或「只存文字」才会抓。读文件夹清单免费，只为还没存的推文付费。文件夹是 X Premium 的功能。<br>
+          <b>同步全部书签</b>：读 X 的书签总列表，能补上不在任何文件夹里的书签，但只看得到最近 800 条（第一次有花费，保存前会显示预估）。打开后，设成「跳过」的文件夹里的书签也会存下文字；图片和视频仍按各文件夹的设置。</p>
+        ${partRow("bookmarks", "bookmarks.every_days", "同步全部书签", "bookmarks", "立即同步全部书签")}
+        <div class="form" data-unfiled style="${cfg["bookmarks.enabled"] ? "" : "display:none"}">${sel("folders.unfiled_policy", "不在任何文件夹的书签：图片和视频", pol)}</div>
+        <h4 class="sub" id="p-folders">X 书签文件夹</h4>
+        ${partRow("folders", "folders.check_every_days", "检查 X 书签文件夹", "folders", "立即检查文件夹")}
+        <p class="help sub">读文件夹清单免费，抓推文内容收费。一次检查里，所有文件夹合计最多自动抓下面设置的条数；放不下的文件夹先不抓，显示预计费用等你确认。上次检查：${ago(fo.last_check)}。<br>第一次会把每个文件夹的清单读到底，X 有频率限制，书签多时要等几十分钟；之后读到没有新内容的一页就停。也可以点「导入链接」粘贴推文链接，按这个文件夹的设置保存。</p>
         <div class="tablewrap"><table><thead><tr><th>文件夹</th><th>媒体</th><th class="num">已知</th><th class="num">已存</th><th>上次检查</th><th></th></tr></thead><tbody>
           ${fo.folders.map(f => `<tr><td>${esc(f.name)}</td><td><select data-fpol="${esc(f.folder_id)}" aria-label="${esc(f.name)} 的下载方式">${pol.map(([v, t]) => `<option value="${v}" ${f.media_policy === v ? "selected" : ""}>${t}</option>`).join("")}</select></td>
             <td class="num">${f.item_count ?? 0}</td><td class="num">${f.stored}</td><td class="muted" style="font-size:12px">${ago(f.last_synced_at)}</td>
             <td><button class="tool" data-fimport="${esc(f.folder_id)}" ${f.media_policy === "skip" ? `disabled title="先把下载方式改成「下载」或「只存文字」"` : ""}>导入链接</button>${f.held ? `<div class="row" style="margin-top:6px"><span class="warn-text" style="font-size:12px">${f.held.posts} 条待确认 · 约 $${f.held.usd.toFixed(2)}</span><button class="tool" data-held="fetch" data-fid="${esc(f.folder_id)}" data-posts="${f.held.posts}" ${running ? "disabled" : ""}>抓取</button><button class="tool" data-held="decline" data-fid="${esc(f.folder_id)}" data-posts="${f.held.posts}">不抓</button></div>` : ""}</td></tr>`).join("") || `<tr><td colspan="6" class="muted">还没有同步，点上面的「只检查文件夹」</td></tr>`}
         </tbody></table></div>
-        <div class="form">${inp("folders.check_every_days", "检查间隔（天）", "number", 'step="0.5" min="0.5"')}${inp("folders.confirm_above", "每次检查最多自动抓多少条新推文", "number", 'step="1" min="1"')}${sel("folders.unfiled_policy", "不在任何文件夹的书签", pol)}${sel("folders.default_policy", "新出现的文件夹默认", pol)}</div>
-        <div class="row"><button class="tool primary" data-save="folders">保存</button></div></section>
+        <div class="form">${inp("folders.confirm_above", "每次检查最多自动抓多少条新推文", "number", 'step="1" min="1"')}${sel("folders.default_policy", "新出现的文件夹默认", pol)}</div>
+        <div class="row"><button class="tool primary" data-save="bookmarks">保存</button></div></section>
+
+      <section class="panel" data-panel="likes" id="p-likes"><h3>喜欢</h3>
+        <p class="help">只能读你自己账号的喜欢：X 从 2024 年 6 月起把所有人的喜欢设为私密，别人的读不到。第一次同步会读 X 给得出的全部（约 800 条，有花费，保存前显示预估），之后只读新的。
+          更早的喜欢用下面的「导入 X 数据导出」免费导入。${(st.missing_scopes || []).includes("like.read") ? `<br><span class="warn-text">你的授权缺少 like.read，喜欢读不了：<a href="#setup">去重新授权</a></span>` : ""}</p>
+        ${partRow("likes", "likes.every_days", "同步我的喜欢", "likes", "立即同步喜欢")}
+        <div class="form">${sel("likes.media_policy", "喜欢里的图片和视频", pol)}</div>
+        <div class="row"><button class="tool primary" data-save="likes">保存</button></div></section>
+
+      <section class="panel" data-panel="mine" id="p-mine"><h3>我的推文</h3>
+        <p class="help">你自己发的推文（不含转推），图片和视频一起保存。第一次同步会读 X 给得出的全部（约 3200 条，有花费，保存前显示预估），之后只读新的。更早的推文用下面的「导入 X 数据导出」免费导入。</p>
+        ${partRow("mine", "mine.every_days", "同步我发的推文", "mine", "立即同步我的推文", "mine")}</section>
+
+      ${importPanel()}
 
       <section class="panel" data-panel="budget"><h3>费用闸门</h3>
         <p class="help">任何一道触发都会停下来，等你在这里恢复。当前余额 ${money(st.balance)}，累计估算花费 ${money3(st.spent_total)}，今天 ${money3(st.spent_today)}。</p>
         <div class="form">${inp("budget.total_usd", "累计花费上限（$）", "number", 'step="0.5" min="0"')}${inp("budget.min_balance_usd", "余额低于此值时停止（$）", "number", 'step="0.5" min="0"')}${inp("budget.daily_usd", "每天花费上限（$，0 为不限）", "number", 'step="0.1" min="0"')}</div>
         <div class="row"><button class="tool primary" data-save="budget">保存</button></div></section>
 
-      <section class="panel"><h3>X 账号与凭据</h3>
-        <p class="help">开发者凭据、账号授权、回调地址和故障检查都在「连接 X」页。</p>
-        <div class="row"><a class="tool" href="#setup">打开「连接 X」</a>
-          <span class="muted" style="font-size:12px">${st.token_error ? `上次错误：${esc(st.token_error)}` : st.connected === false ? "还没连接" : "当前连接正常"}</span></div></section>
-
-      <section class="panel" data-panel="adv"><h3>其他设置</h3>
+      <section class="panel" data-panel="adv" id="p-adv"><h3>其他设置</h3>
         <div class="form">${sel("watch.default_backfill", "添加推主时默认回溯", modes)}${inp("watch.default_value", "默认 N（条或月）", "number", 'min="1"')}
           ${inp("bookmarks.first_page_size", "书签增量第一页条数（0 = 自动）", "number", 'min="0" max="100"')}${inp("bookmarks.stop_after_known", "连续遇到几条已存就停", "number", 'min="1" max="50"')}
           ${inp("media.max_video_mb", "视频大小上限（MB，0 为不限）", "number", 'min="0"')}</div>
@@ -747,22 +851,40 @@
     ? `<br><span class="warn-text">旧版没翻到底；勾选后再应用一次「全部 · 完整」，会从已存最旧的那条往前搜</span>` : "";
   const W = { pick: {}, mode: null, value: null };
   const modeLabel = (m, v) => ({ now: "从现在开始", count: `最近 ${v} 条`, months: `最近 ${v} 个月`, all: "全部 · 省钱", "all-max": "全部 · 完整" }[m] || "—");
-  function summarize(js) {
-    if (!js) return "";
-    try { const s = JSON.parse(js), bits = [];
-      if (s.bookmarks) bits.push(`书签 +${s.bookmarks.new}`);
-      if (s.folders && typeof s.folders === "object") bits.push(`文件夹 +${Object.values(s.folders).reduce((a, f) => a + (f.new || 0), 0)}`);
-      const held = s.folders && typeof s.folders === "object" ? Object.values(s.folders).reduce((a, f) => a + (f.held || 0), 0) : 0;
-      if (held) bits.push(`${held} 条等你确认费用`);
-      if (s.folder_fetch) bits.push(`「${s.folder_fetch.folder}」新抓 ${s.folder_fetch.fetched || 0} · 拿不到 ${s.folder_fetch.unavailable || 0}`);
-      if (s.users) bits.push(`推主 ${Object.keys(s.users).length} 个`);
-      if (s.folder_import) bits.push(`导入「${s.folder_import.folder}」${s.folder_import.pasted} 条 · 新抓 ${s.folder_import.fetched || 0} · 拿不到 ${s.folder_import.unavailable || 0}`);
-      if (s.likes) bits.push(`喜欢 +${s.likes.new}`);
-      if (s.mine) bits.push(`我的推文 +${s.mine.new}`);
-      if (s.likes_fill) bits.push(`补全喜欢 ${s.likes_fill.fetched ?? s.likes_fill.got ?? ""}`);
-      if (s.user) bits.push(`推主 +${(s.user.incremental?.kept || 0) + (s.user.backfill?.kept || 0)}`);
-      return bits.join(" · "); } catch { return ""; }
+  // what one run changed, one line per kind, with counts (names from /api/jobs)
+  function runDetail(r, names) {
+    let s; try { s = JSON.parse(r.summary_json || "{}"); } catch { return []; }
+    const out = [], fn = names?.folders || {}, un = names?.users || {}, n = v => Number(v) || 0;
+    if (s.bookmarks && typeof s.bookmarks === "object") out.push(`全部书签：新增 ${n(s.bookmarks.new)} 条`);
+    if (s.folders && typeof s.folders === "object") {
+      const fs = Object.entries(s.folders).filter(([, f]) => f && typeof f === "object");
+      const got = fs.filter(([, f]) => n(f.fetched)).map(([id, f]) => `「${fn[id] || id}」${n(f.fetched)}`);
+      const held = fs.reduce((a, [, f]) => a + n(f.held), 0), listed = fs.reduce((a, [, f]) => a + n(f.new), 0);
+      out.push(`书签文件夹：检查 ${fs.length} 个，${got.length ? "新存 " + got.join("、") : "没有新存的推文"}${listed ? `（清单里新出现 ${listed} 条）` : ""}${held ? `，${held} 条等你确认费用` : ""}`);
+    }
+    if (s.users && typeof s.users === "object") {
+      const us = Object.entries(s.users), kept = ([, u]) => n(u?.incremental?.kept) + n(u?.backfill?.kept);
+      const got = us.filter(u => kept(u)).sort((a, b) => kept(b) - kept(a));
+      const errs = us.filter(([, u]) => u?.error).length;
+      out.push(`推主：检查 ${us.length} 个，${got.length ? `${got.length} 个有新推文共 ${got.reduce((a, u) => a + kept(u), 0)} 条（${got.slice(0, 6).map(u => "@" + (un[u[0]] || u[0]) + " " + kept(u)).join("、")}${got.length > 6 ? " 等" : ""}）` : "没有新推文"}${errs ? `，${errs} 个出错` : ""}`);
+    }
+    if (s.user) out.push(`单个推主：新存 ${n(s.user.incremental?.kept) + n(s.user.backfill?.kept)} 条`);
+    if (s.likes) out.push(`喜欢：新增 ${n(s.likes.new)} 条`);
+    if (s.mine) out.push(`我的推文：新增 ${n(s.mine.new)} 条`);
+    if (s.likes_fill) out.push(`补全喜欢：${n(s.likes_fill.fetched ?? s.likes_fill.got)} 条`);
+    if (s.folder_fetch) out.push(`「${s.folder_fetch.folder}」待确认的：新存 ${n(s.folder_fetch.fetched)} 条，拿不到 ${n(s.folder_fetch.unavailable)} 条`);
+    if (s.folder_import) out.push(`导入到「${s.folder_import.folder}」：${n(s.folder_import.pasted)} 条，新存 ${n(s.folder_import.fetched)} 条，拿不到 ${n(s.folder_import.unavailable)} 条`);
+    if (s.import) out.push(`导入压缩包：${["likes", "mine"].filter(k => s.import[k]).map(k => `${k === "likes" ? "喜欢" : "推文"} ${n(s.import[k].new)} 条新的`).join("、") || "没有新内容"}`);
+    if (s.following) out.push(`关注列表：${n(s.following.following)} 人`);
+    if (s.media && typeof s.media === "object") {
+      if (s.media.error) out.push(`下载媒体出错：${s.media.error}`);
+      else { const m = s.media, extra = [["dedup", "重复的"], ["too_large", "过大跳过"], ["failed", "失败"], ["gone", "已删除"]].filter(([k]) => n(m[k])).map(([k, t]) => `${t} ${n(m[k])}`);
+        out.push(`下载媒体：${n(m.done)} 个${extra.length ? "（" + extra.join("，") + "）" : ""}`); }
+    }
+    if (s.recovered_payloads) out.push(`补存上次中断时已付费的内容：${n(s.recovered_payloads)} 页`);
+    return out;
   }
+
   function candHtml(modes) {
     const u = T.cand, d = S.settings || {};
     const mode = T.mode ?? d["watch.default_backfill"] ?? "now", val = T.value ?? d["watch.default_value"] ?? 50;
@@ -805,11 +927,19 @@
   // ------------------------------------------------------------------ costs page
   async function renderCosts() {
     const box = document.getElementById("content");
-    const c = await api("/api/costs"); const st = S.status || {};
+    const [c, jb] = await Promise.all([api("/api/costs"), api("/api/jobs?limit=50")]); const st = S.status || {};
     box.innerHTML = `<div class="panels">
       <section class="panel"><h3>概况</h3><div class="row mono" style="gap:24px">
         <span>余额 <b>${money(st.balance)}</b></span><span>本月估算 ${money3(st.spent_month)}</span><span>今天 ${money3(st.spent_today)}</span><span>累计 ${money3(st.spent_total)}</span></div>
         <p class="help" style="margin:0">「实际」是两次余额快照之间的差，「估算」是同一时段本地按单价算的。两者对不上说明单价需要调整（在抓取任务页的「单价」里改）。X 的扣费偶尔会延迟几分钟入账。</p></section>
+      <section class="panel" id="p-runs"><h3>运行记录</h3>
+        <p class="help" style="margin:0">每次同步（自动或手动）更新了什么、更新了多少，花了多少钱。「估算花费」按本地单价算，「余额」是运行结束时 X 给的余额。</p>
+        <div class="tablewrap"><table class="runs"><thead><tr><th>开始</th><th>任务</th><th>结果</th><th>更新内容</th><th class="num">估算花费</th><th class="num">余额</th></tr></thead><tbody>
+          ${jb.runs.map(r => { const d = runDetail(r, jb.names); return `<tr><td class="mono">${full(r.started_at)}</td><td>${esc(jobName(r.job_key) || r.job_key)}</td>
+            <td>${r.status === "ok" ? `<span class="pill ok">完成</span>` : r.status === "running" ? `<span class="pill dim">运行中</span>` : `<span class="pill bad">${r.status === "halted" ? "被闸门停止" : "出错"}</span>`}</td>
+            <td class="wrap upd">${r.error ? `<div class="warn-text">${esc(r.error)}</div>` : ""}${d.length ? d.map(x => `<div>${esc(x)}</div>`).join("") : r.error ? "" : `<span class="muted">没有更新</span>`}</td>
+            <td class="num">${money3(r.est_cost_usd)}</td><td class="num">${money(r.balance_after)}</td></tr>`; }).join("") || `<tr><td colspan="6" class="muted">还没有运行记录</td></tr>`}
+        </tbody></table></div></section>
       <section class="panel"><h3>对账</h3><div class="tablewrap"><table><thead><tr><th>从</th><th>到</th><th class="num">实际</th><th class="num">估算</th><th class="num">调用</th></tr></thead><tbody>
         ${c.reconcile.map(r => `<tr class="${Math.abs(r.actual - r.estimate) >= 0.01 ? "mismatch" : ""}"><td class="mono">${full(r.from)}</td><td class="mono">${full(r.to)}</td><td class="num">${money3(r.actual)}</td><td class="num">${money3(r.estimate)}</td><td class="num">${r.calls}</td></tr>`).join("") || `<tr><td colspan="5" class="muted">还没有数据</td></tr>`}</tbody></table></div></section>
       <section class="panel"><h3>按接口</h3><div class="tablewrap"><table><thead><tr><th>接口</th><th class="num">调用</th><th class="num">返回条数</th><th class="num">估算</th></tr></thead><tbody>
@@ -836,7 +966,7 @@
     catch (err) { toast("无法预估：" + err.message); return false; }
     if (r.invalid?.length) { toast("有填错的项：" + r.invalid.join("、")); return false; }
     if (!r.items.length) { toast("没有改动"); return false; }
-    if (quiet && !r.costs_money) return true;
+    if (quiet && !r.costs_money) return r;
     return new Promise(resolve => {
       const el = document.createElement("div");
       el.className = "modal"; el.setAttribute("role", "dialog"); el.setAttribute("aria-modal", "true");
@@ -848,7 +978,7 @@
         <div class="totals"><span>一次性 ${fmtCost(r.once_usd)}</span><span>每天 ${fmtCost(r.daily_usd)}</span><span>约每月 ${fmtCost(r.monthly_usd)}</span></div>
         <p class="muted" style="margin:0;font-size:12px">按本地记录的平均值和你设置的单价估算，实际以 X 扣费为准。</p>
         <div class="row" style="justify-content:flex-end"><button class="tool" data-m="0">取消</button><button class="tool primary" data-m="1">确认${r.costs_money ? "，接受这些花费" : ""}</button></div></div>`;
-      const finish = ok => { el.parentNode && el.parentNode.removeChild(el); resolve(ok); };
+      const finish = ok => { el.parentNode && el.parentNode.removeChild(el); resolve(ok ? r : false); };
       el.addEventListener("click", e => { const b = e.target.closest("[data-m]"); if (b) finish(b.dataset.m === "1"); else if (e.target === el) finish(false); });
       el.addEventListener("keydown", e => { if (e.key === "Escape") finish(false); });
       document.body.append(el); el.querySelector('[data-m="1"]').focus();
@@ -900,14 +1030,19 @@
     const t = S.items[S.lb.i]; if (!t) return closeLb();
     const n = t.media.length, k = Math.min(S.lb.k, Math.max(0, n - 1)), m = t.media[k];
     const what = m && m.type === "photo" ? "图片" : "视频";
-    const notDone = t.media.filter(x => x.status !== "done" && !(x.status === "pending" && x.skip === "forced"));
+    const notDone = t.media.filter(canDl);
     const allBtn = notDone.length > 1 ? `<button class="tool" data-forceall>下载这条的全部 ${notDone.length} 个</button>` : "";
-    const why = m && (m.skip === "policy" ? "按文件夹的设置没有下载" : m.status === "failed" ? "上次下载失败" : m.status === "pending" ? "还在等待下载" : "没有下载");
+    const why = m && (m.skip === "policy" ? "按文件夹的设置没有下载" : m.status === "failed" ? "上次下载失败" : m.status === "pending" ? "还在等待下载"
+      : m.status === "gone" ? "在 X 上已经删除，下载不到了" : m.status === "unsupported" ? "地址不在 X 的图片服务器上，没有下载" : "没有下载");
+    const szNote = m?.bytes ? `（${m.bytes_min ? "至少" : "约"} ${mb(m.bytes)}）` : "";
+    const dlBtn = m && canDl(m) ? `<button class="tool primary" data-forcedl="${esc(m.key)}">下载这个${what}${szNote}</button>` : "";
     const media = !m ? `<div class="textonly">${esc(t.text)}</div>`
-      : big(m) ? `<div class="textonly" style="font-size:14px;display:grid;gap:14px;justify-items:center;text-align:center">${m.thumb ? `<img alt="" src="${esc(m.thumb)}" style="max-height:50vh;opacity:.6">` : ""}<span>这个视频${m.bytes ? "约 " + mb(m.bytes) + "，" : ""}超过了大小上限，没有下载。</span><div class="row" style="justify-content:center"><button class="tool primary" data-forcedl="${esc(m.key)}">下载这个视频</button>${allBtn}</div><span class="muted" style="font-size:12px">上限在「抓取任务 → 其他设置」里改，调高后会自动补下。</span></div>`
-      : m.status !== "done" && m.skip === "forced" && m.status === "pending" ? `<div class="textonly" style="font-size:14px">这个${what}已排队，正在下载，完成后重新打开就能看。</div>`
+      : big(m) ? `<div class="textonly" style="font-size:14px;display:grid;gap:14px;justify-items:center;text-align:center">${m.thumb ? `<img alt="" src="${esc(m.thumb)}" style="max-height:50vh;opacity:.6">` : ""}<span>这个视频${m.bytes ? (m.bytes_min ? "至少 " : "约 ") + mb(m.bytes) + "，" : ""}超过了大小上限，没有下载。</span><div class="row" style="justify-content:center">${dlBtn}${allBtn}</div><span class="muted" style="font-size:12px">上限在「抓取任务 → 其他设置」里改，调高后会自动补下。</span></div>`
+      : queuedDl(m) ? `<div class="textonly" style="font-size:14px;display:grid;gap:14px;justify-items:center;text-align:center">${m.thumb ? `<img alt="" src="${esc(m.thumb)}" style="max-height:50vh;opacity:.6">` : ""}
+          <span class="mchip big q" data-mk="${esc(m.key)}"><span class="mlabel">这个${what}已排队${szNote}，轮到时开始下载</span><span class="mbar" hidden><i></i></span></span>
+          <span class="muted" style="font-size:12px">下载完成后这里会自动显示，不用刷新。</span></div>`
       : m.status !== "done" ? `<div class="textonly" style="font-size:14px;display:grid;gap:14px;justify-items:center;text-align:center">${m.thumb ? `<img alt="" src="${esc(m.thumb)}" style="max-height:50vh;opacity:.6">` : ""}<span>这个${what}${why}。</span>
-          <div class="row" style="justify-content:center"><button class="tool primary" data-forcedl="${esc(m.key)}">下载这个${what}</button>${allBtn}</div>
+          <div class="row" style="justify-content:center">${dlBtn}${allBtn}</div>
           <span class="muted" style="font-size:12px">从 X 的图片服务器下载，不花 API 钱；下载后一直保留。</span></div>`
       : m.type === "photo" ? `<img alt="${esc(m.alt || "")}" src="${esc(m.src)}">`
       : `<video src="${esc(m.src)}" controls autoplay playsinline ${m.type === "animated_gif" ? "loop muted" : ""} poster="${esc(m.thumb || "")}"></video>`;
@@ -917,7 +1052,7 @@
         <button class="lb-btn post prev" data-lbi="-1" ${S.lb.i === 0 ? "disabled" : ""}>上一条</button><button class="lb-btn post next" data-lbi="1">下一条</button></div>
       <aside class="lb-side"><button class="lb-close" data-lbclose aria-label="关闭">✕</button>
         ${metaHtml(t)}<p class="ctext">${esc(t.text)}</p>${quoteHtml(t.quoted)}${tagsHtml(t, true)}
-        <dl class="kv"><dt>发布</dt><dd>${full(t.created_at)}</dd><dt>推文 ID</dt><dd>${esc(t.id)}</dd>${m ? `<dt>尺寸</dt><dd>${m.w || "?"}×${m.h || "?"}${m.duration_ms ? " · " + dur(m.duration_ms) : ""}</dd>` : ""}</dl>
+        <dl class="kv"><dt>发布</dt><dd>${full(t.created_at)}</dd><dt>推文 ID</dt><dd>${esc(t.id)}</dd>${m ? `<dt>尺寸</dt><dd>${m.w || "?"}×${m.h || "?"}${m.duration_ms ? " · " + dur(m.duration_ms) : ""}</dd><dt>文件</dt><dd>${esc(mstate(m).label)}</dd>` : ""}</dl>
         <div class="tagedit"><span class="muted" style="font-size:12px">本地标签</span>
           <div class="tags">${(t.tags || []).map(g => `<span class="tag local"># ${esc(g.name)} <button class="untag" data-untag="${g.id}" aria-label="去掉标签 ${esc(g.name)}">×</button></span>`).join("")}</div>
           <div class="row" style="gap:6px"><input id="lb-tag" list="lb-tags" placeholder="输入标签，回车添加" aria-label="添加标签" autocomplete="off">
@@ -997,17 +1132,15 @@
       if (t.closest("[data-lbclose]") || t.matches("[data-lbbg]")) return closeLb();
       const lk = t.closest("[data-lbk]"); if (lk) { const n = S.items[S.lb.i].media.length; S.lb.k = (S.lb.k + Number(lk.dataset.lbk) + n) % n; return renderLb(); }
       const li = t.closest("[data-lbi]"); if (li) return lbStep(Number(li.dataset.lbi));
-      const fd = t.closest("[data-forcedl]"); if (fd) { fd.disabled = true; fd.textContent = "已排队…";
-        try { const r = await api(`/api/media/${encodeURIComponent(fd.dataset.forcedl)}/download`, { method: "POST" });
-          toast(r.started ? "开始下载，完成后刷新就能看" : "已排队，当前任务跑到下载媒体时会一起下");
-          const m = S.items[S.lb.i].media.find(x => x.key === fd.dataset.forcedl); if (m) { m.status = "pending"; m.skip = "forced"; } refreshStatus(); renderLb(); }
-        catch (err) { toast(err.message); fd.disabled = false; fd.textContent = "重试下载"; } return; }
-      const fa = t.closest("[data-forceall]"); if (fa) { const post = S.items[S.lb.i];
-        const keys = post.media.filter(x => x.status !== "done").map(x => x.key); fa.disabled = true; fa.textContent = "已排队…";
+      // download buttons: in the lightbox and on the cards (a card's button does not open it)
+      const fd = t.closest("[data-forcedl], [data-forceall], [data-forcekeys]"); if (fd) { e.stopPropagation();
+        const keys = fd.dataset.forcedl ? [fd.dataset.forcedl] : fd.dataset.forcekeys ? fd.dataset.forcekeys.split(" ")
+          : S.items[S.lb.i].media.filter(canDl).map(x => x.key);
+        const label = fd.textContent; fd.disabled = true; fd.textContent = "排队…";
         try { const r = await api("/api/media/download", { method: "POST", body: { keys } });
-          toast(r.started ? `开始下载 ${r.queued} 个，完成后重新打开就能看` : `已排队 ${r.queued} 个，当前任务跑到下载媒体时会一起下`);
-          post.media.forEach(x => { if (x.status !== "done") { x.status = "pending"; x.skip = "forced"; } }); refreshStatus(); renderLb(); }
-        catch (err) { toast(err.message); fa.disabled = false; fa.textContent = "重试下载"; } return; }
+          toast(r.started ? `开始下载 ${r.queued} 个，完成后会自动显示` : `已排队 ${r.queued} 个，当前任务跑到下载媒体时会一起下`);
+          markQueued(keys); refreshStatus(); kickMedia(); }
+        catch (err) { toast(err.message); fd.disabled = false; fd.textContent = label; } return; }
       const del = t.closest("[data-del]"); if (del) {
         if (del.dataset.confirm !== "1") { del.dataset.confirm = "1"; del.textContent = "确认删除？再点一次"; return; }
         await api("/api/tweets/" + del.dataset.del, { method: "DELETE" }); toast("已从本地删除，以后同步也不会再存"); S.items.splice(S.lb.i, 1); closeLb(); renderContent(); return; }
@@ -1039,6 +1172,9 @@
           toast("已结清"); await refreshStatus(); return renderCosts(); } catch (err) { toast(err.message); } return; }
       // tasks
       const go = t.closest("[data-goto]"); if (go) { S.gotoPanel = go.dataset.goto; }
+      const jp = t.closest("[data-jump]"); if (jp) { const el = document.getElementById("p-" + jp.dataset.jump); if (el) {
+        el.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
+        const pan = el.closest(".panel") || el; pan.classList.remove("flash"); void pan.offsetWidth; pan.classList.add("flash"); } return; }
       if (t.closest("#side-edit, [data-side-edit]")) return sideEditor();
       if (t.closest("#imp-up")) return uploadArchive();
       const isc = t.closest("[data-impscan]"); if (isc) return scanArchive(isc.dataset.impscan);
@@ -1061,7 +1197,21 @@
           toast(action === "fetch" ? "已开始抓取" : "好的，这些不会再抓；把文件夹改成「跳过」再改回来可以重新选择"); }
         catch (err) { toast(err.message); }
         await refreshStatus(); return renderTasks(); }
-      const run = t.closest("[data-run]"); if (run) { if (run.dataset.run !== "media" && !(await confirmChange({ ["action:" + run.dataset.run]: true }, jobName(run.dataset.run)))) return; try { await api("/api/jobs/" + run.dataset.run, { method: "POST", body: {} }); toast("已开始：" + jobName(run.dataset.run)); await refreshStatus(); renderTasks(); } catch (err) { toast(err.message); } return; }
+      const run = t.closest("[data-run]"); if (run) {
+        const job = run.dataset.run;
+        // the daily run carries the plan the user accepted; if it changed meanwhile, show the new one
+        for (let i = 0; i < 2; i++) {
+          let ok = true;
+          if (job !== "media" && !(ok = await confirmChange({ ["action:" + job]: true }, jobName(job)))) return;
+          try {
+            await api("/api/jobs/" + job, { method: "POST", body: ok.plan ? { parts: ok.plan.daily } : {} });
+            toast("已开始：" + jobName(job)); await refreshStatus(); renderTasks(); return;
+          } catch (err) {
+            if (!String(err.message).startsWith("plan_changed") || i) { toast(err.message.replace(/^plan_changed: /, "")); return; }
+            toast("要同步的内容变了，请看一下新的预估");
+          }
+        }
+        return; }
       const save = t.closest("[data-save]"); if (save) {
         const panel = save.closest("details, .panel"), body = {};
         panel.querySelectorAll("[data-key]:not([type=password])").forEach(el => { body[el.dataset.key] = el.type === "checkbox" ? el.checked : el.type === "number" ? Number(el.value) : el.value; });
@@ -1174,7 +1324,10 @@
         await api("/api/watch/" + wrow.dataset.w, { method: "DELETE" }); toast("已移除（已存的推文保留）"); return renderTasks(); }
       if (wrow && t.closest("[data-wrun]")) { if (!(await confirmChange({ ["action:user:" + wrow.dataset.w]: true }, "立即抓取"))) return; try { await api("/api/jobs/user", { method: "POST", body: { user_id: wrow.dataset.w } }); toast("开始抓取"); await refreshStatus(); renderTasks(); } catch (err) { toast(err.message); } return; }
     });
+    // remember the account list folded or open only when the user clicks it (rendering it open fires "toggle" too)
+    document.addEventListener("click", e => { const sm = e.target.closest?.("details.wlist > summary"); if (sm) store.set("watchOpen", !sm.parentElement.open); }, true);
     document.addEventListener("change", async e => {
+      if (e.target.matches('[data-key="bookmarks.enabled"]')) { const u = document.querySelector("[data-unfiled]"); if (u) u.style.display = e.target.checked ? "" : "none"; }
       const t = e.target;
       if (t.id === "date") { S.date = t.value; return loadFirst(); }
       if (t.id === "w-mode") { T.mode = t.value; const v = document.getElementById("w-value"); if (v) T.value = Number(v.value); saveCandOpts(); await renderTasks(); return updateEstimate(); }
