@@ -1342,7 +1342,7 @@ check("N4 nothing left to queue -> 404", lan.post("/api/media/download", json={"
 # ---- N5 a forced download queued while a media run is going is taken in the same run ------
 real_fetch = media._fetch
 queued_mid = []
-def fetch_and_queue(http, url, dest, cap=0):
+def fetch_and_queue(http, url, dest, cap=0, progress=None):
     if not queued_mid:
         conn.execute("UPDATE media SET download_status='pending', skip_reason='forced' WHERE media_key='ky2'")
         queued_mid.append(1)
@@ -2527,6 +2527,101 @@ check("FP20 all folders skipped: free only when new folders are skipped too", fr
 check("FP21 a manual save without any link previews as free", not impact.preview(cfg, fp_db, {"action:manual": "hi"})["costs_money"]
       and impact.preview(cfg, fp_db, {"action:manual": ",123456789,987654321"})["costs_money"])
 fp_db.close()
+
+
+# ---- M1 media only from X's CDN; live progress; sizes of media not downloaded -------------
+check("M1 CDN addresses pass, others do not",
+      media.cdn_url_ok("https://pbs.twimg.com/media/a.jpg?name=orig") and media.cdn_url_ok("https://video.twimg.com/a.mp4")
+      and not any(media.cdn_url_ok(u) for u in ("http://pbs.twimg.com/a.jpg", "https://192.168.1.1/a.jpg",
+                                                  "https://twimg.com.evil.example/a.jpg", "https://u:p@pbs.twimg.com/a.jpg", None, "")))
+hits = []
+def m1_transport(req):
+    hits.append(str(req.url))
+    if req.url.host == "video.twimg.com":
+        return httpx.Response(302, headers={"location": "http://192.168.1.1/admin"})
+    return httpx.Response(200, content=b"x")
+try:
+    media._fetch(httpx.Client(transport=httpx.MockTransport(m1_transport)), "http://127.0.0.1:8765/api/status", TMP / "m1")
+    check("M1 a non-CDN address is refused before any request", False)
+except media.BadHost:
+    check("M1 a non-CDN address is refused before any request", hits == [], hits)
+try:
+    with media.cdn_client(cfg, transport=httpx.MockTransport(m1_transport)) as c_:
+        media._fetch(c_, "https://video.twimg.com/r.mp4", TMP / "m1")
+    check("M1 a redirect off the CDN is not followed", False)
+except media.BadHost:
+    check("M1 a redirect off the CDN is not followed", hits == ["https://video.twimg.com/r.mp4"], hits)
+
+with tx(conn):
+    conn.execute("INSERT INTO tweets(tweet_id,author_id,text,created_at,raw_json,first_seen_at) VALUES('97601','1','m','2026-11-05T00:00:00.000Z','{}','x')")
+    conn.execute("INSERT INTO tweet_sources(tweet_id,source,first_seen_at) VALUES('97601','manual','x')")
+    conn.execute("INSERT INTO media(media_key,type,remote_url,download_status) VALUES('km_bad','photo','http://10.0.0.7/x.jpg','pending')")
+    conn.execute("INSERT INTO media(media_key,type,remote_url,download_status) VALUES('km_ok','photo','https://pbs.twimg.com/media/m1.png?name=orig','pending')")
+    conn.execute("INSERT INTO tweet_media VALUES('97601','km_bad',0)")
+    conn.execute("INSERT INTO tweet_media VALUES('97601','km_ok',1)")
+conn.execute("UPDATE media SET download_status='done' WHERE media_key NOT IN ('km_bad','km_ok') AND download_status<>'done'")
+seen_progress = []
+def m1_png(req):
+    hits.append(str(req.url))
+    return httpx.Response(200, content=PNG, headers={"content-length": str(len(PNG))})
+orig_adv = media.PROGRESS.advance
+media.PROGRESS.advance = lambda k, got, total: (seen_progress.append((k, got, total, media.PROGRESS.snapshot()["total"])), orig_adv(k, got, total))[1]
+hits.clear()
+media.httpx.Client = lambda *a, **k: orig_client(transport=httpx.MockTransport(m1_png))
+seq0 = media.PROGRESS.seq
+media.run_media(conn, cfg, echo=lambda *_: None)
+media.httpx.Client = orig_client
+media.PROGRESS.advance = orig_adv
+st_m1 = dict(conn.execute("SELECT media_key, download_status FROM media WHERE media_key IN ('km_bad','km_ok')").fetchall())
+check("M1 media with a non-CDN address: never requested, marked unsupported (no retries)",
+      st_m1 == {"km_bad": "unsupported", "km_ok": "done"} and not any("10.0.0.7" in h for h in hits), (st_m1, hits))
+check("M1 progress reported bytes as they arrived, total = files to download",
+      ("km_ok", len(PNG), len(PNG), 2) in seen_progress, seen_progress)
+snap = media.PROGRESS.snapshot(seq0)
+check("M1 after the run: not active, both changes listed for the page",
+      not snap["active"] and set(snap["finished"]) == {"km_bad", "km_ok"} and snap["items"] == [], snap)
+r_ = lan.get(f"/api/media/progress?since={seq0}")
+check("M1 progress endpoint returns the changed media rows",
+      r_.status_code == 200 and r_.json()["media"]["km_ok"]["status"] == "done" and r_.json()["seq"] == media.PROGRESS.seq, r_.text[:300])
+
+with tx(conn):
+    conn.execute("INSERT INTO media(media_key,type,remote_url,download_status,skip_reason) VALUES('km_sz','video','https://video.twimg.com/s.mp4','skipped','policy')")
+    conn.execute("INSERT INTO media(media_key,type,remote_url,download_status,skip_reason) VALUES('km_sz2','video','https://10.0.0.7/s.mp4','skipped','policy')")
+heads = []
+def m1_head(req):
+    heads.append((req.method, str(req.url)))
+    return httpx.Response(200, headers={"content-length": "123456789"})
+media.httpx.Client = lambda *a, **k: orig_client(transport=httpx.MockTransport(m1_head))
+r_ = lan.post("/api/media/sizes", json={"keys": ["km_sz", "km_sz2", "km_ok", "nope"]})
+r2_ = lan.post("/api/media/sizes", json={"keys": ["km_sz"]})
+media.httpx.Client = orig_client
+check("M1 size of a media not downloaded: one HEAD to the CDN, then kept",
+      r_.json()["sizes"] == {"km_sz": 123456789} and r2_.json()["sizes"] == {"km_sz": 123456789}
+      and heads == [("HEAD", "https://video.twimg.com/s.mp4")]
+      and conn.execute("SELECT bytes FROM media WHERE media_key='km_sz'").fetchone()[0] == 123456789, (r_.text, heads))
+
+
+# ---- M2 a download asked for mid-run is taken even if the run passed it over by policy -----
+with tx(conn):
+    conn.execute("INSERT INTO tweets(tweet_id,author_id,text,created_at,raw_json,first_seen_at) VALUES('97602','1','m','2026-11-06T00:00:00.000Z','{}','x')")
+    conn.execute("INSERT INTO tweet_sources(tweet_id,source,first_seen_at) VALUES('97602','bookmark','x')")   # unfiled: skip
+    conn.execute("INSERT INTO media(media_key,type,remote_url,download_status,skip_reason) VALUES('km_late','photo','https://pbs.twimg.com/media/late.png','skipped','policy')")
+    conn.execute("INSERT INTO media(media_key,type,remote_url,download_status) VALUES('km_first','photo','https://pbs.twimg.com/media/first.png','pending')")
+    conn.execute("INSERT INTO tweet_media VALUES('97602','km_late',0)")
+    conn.execute("INSERT INTO tweet_media VALUES('97601','km_first',2)")
+asked = []
+def m2_png(req):
+    asked.append(req.url.path)
+    if req.url.path.endswith("first.png") and len(asked) == 1:   # the user forces km_late meanwhile
+        conn.execute("UPDATE media SET download_status='pending', skip_reason='forced', attempts=0 WHERE media_key='km_late'")
+    return httpx.Response(200, content=PNG)
+media.httpx.Client = lambda *a, **k: orig_client(transport=httpx.MockTransport(m2_png))
+cfg.raw["folders"]["unfiled_policy"] = "skip"
+media.run_media(conn, cfg, echo=lambda *_: None)
+media.httpx.Client = orig_client
+check("M2 forced after the run passed it over (policy skip): downloaded in the same run",
+      conn.execute("SELECT download_status FROM media WHERE media_key='km_late'").fetchone()[0] == "done"
+      and "/media/late.png" in asked, asked)
 
 print()
 failed = [n for n, ok in results if not ok]

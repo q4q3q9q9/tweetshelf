@@ -17,7 +17,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import impact, jobs, manual, oauth, profile, settings, sidebar
+from . import impact, jobs, manual, media, oauth, profile, settings, sidebar
 from . import setup as xsetup
 from .db import connect, get_meta, now, set_meta, tx
 from .log import kv, log, setup as setup_logging
@@ -99,12 +99,34 @@ def _media_for(conn, ids: list[str]) -> dict[str, list]:
     for m in conn.execute(
             f"""SELECT tm.tweet_id, tm.position, m.* FROM tweet_media tm JOIN media m USING(media_key)
                 WHERE tm.tweet_id IN ({q}) ORDER BY tm.tweet_id, tm.position""", ids):
-        out[m["tweet_id"]].append({
-            "type": m["type"], "w": m["width"], "h": m["height"], "duration_ms": m["duration_ms"],
-            "src": _file_url(m["local_path"]), "thumb": _file_url(m["thumb_path"] or (m["local_path"] if m["type"] == "photo" else None)),
-            "status": m["download_status"], "alt": m["alt_text"], "key": m["media_key"],
-            "bytes": m["bytes"], "skip": m["skip_reason"]})
+        out[m["tweet_id"]].append(_media_out(m))
     return out
+
+
+def _media_out(m) -> dict:
+    return {
+        "type": m["type"], "w": m["width"], "h": m["height"], "duration_ms": m["duration_ms"],
+        "src": _file_url(m["local_path"]), "thumb": _file_url(m["thumb_path"] or (m["local_path"] if m["type"] == "photo" else None)),
+        "status": m["download_status"], "alt": m["alt_text"], "key": m["media_key"],
+        "bytes": m["bytes"], "skip": m["skip_reason"],
+        # over the size limit, and the server did not say the size: bytes is only a lower bound
+        "bytes_min": bool(m["skip_reason"] == "too_large" and "size unknown" in (m["last_error"] or ""))}
+
+
+def _media_by_key(conn, keys: list[str]) -> dict[str, dict]:
+    if not keys:
+        return {}
+    return {m["media_key"]: _media_out(m) for m in conn.execute(
+        f"SELECT * FROM media WHERE media_key IN ({','.join('?' * len(keys))})", keys)}
+
+
+def _running_out(cfg) -> dict | None:
+    """The running job for the page; while media downloads in this process, with its progress."""
+    r = jobs.running(cfg)
+    if r and r.get("step") == "media" and media.PROGRESS.active:
+        p = media.PROGRESS.snapshot(media.PROGRESS.seq)
+        r = {**r, "media": {"done": p["done"], "total": p["total"]}}
+    return r
 
 
 def _tweets_out(conn, rows) -> list[dict]:
@@ -120,7 +142,7 @@ def _tweets_out(conn, rows) -> list[dict]:
             originals[r["tweet_id"]] = r
     shown = {r["tweet_id"]: originals.get(r["retweeted_id"], r) if r["retweeted_id"] else r for r in rows}
     quoted_ids = [v["quoted_id"] for v in shown.values() if v["quoted_id"]]
-    media = _media_for(conn, ids + list(originals) + quoted_ids)
+    media_of = _media_for(conn, ids + list(originals) + quoted_ids)
     users = {}
     quoted = {}
     if quoted_ids:
@@ -153,14 +175,14 @@ def _tweets_out(conn, rows) -> list[dict]:
         qt = quoted.get(v["quoted_id"]) if v["quoted_id"] else None
         out.append({
             "id": r["tweet_id"], "text": v["text"], "created_at": r["created_at"], "lang": v["lang"],
-            "url": v["url"], "author": user(v["author_id"]), "media": media.get(v["tweet_id"], []),
+            "url": v["url"], "author": user(v["author_id"]), "media": media_of.get(v["tweet_id"], []),
             "retweeted_by": user(r["author_id"]) if v is not r else None,
             "bookmarked": bool(r["is_bookmarked"]), "folders": folders.get(r["tweet_id"], []),
             "tags": tags.get(r["tweet_id"], []),
             "is_reply": bool(v["reply_to_id"]),
             "partial": bool(v["partial"]),
             "quoted": {"id": qt["tweet_id"], "text": qt["text"], "author": user(qt["author_id"]),
-                       "media": media.get(qt["tweet_id"], [])[:4], "url": qt["url"]} if qt else
+                       "media": media_of.get(qt["tweet_id"], [])[:4], "url": qt["url"]} if qt else
                       ({"id": v["quoted_id"], "missing": True} if v["quoted_id"] else None),
         })
     return out
@@ -477,6 +499,20 @@ def create_app(cfg) -> FastAPI:
                 r["media"] = "queued"      # the running job downloads media at its end
         return r
 
+    @app.get("/api/media/progress")
+    def media_progress(since: int = 0):
+        """Light poll for the page while media downloads: in memory, plus the rows of media
+        whose state changed since `since` (so cards update without reloading the page)."""
+        p = media.PROGRESS.snapshot(max(0, since))
+        changed = list(dict.fromkeys(p.pop("finished")))[-200:]
+        return {**p, "running": _running_out(cfg), "media": _media_by_key(db(), changed)}
+
+    @app.post("/api/media/sizes")
+    def media_sizes(body: dict = Body(...)):
+        """Sizes of media not downloaded yet (one free HEAD request to X's CDN each, then kept)."""
+        keys = list(dict.fromkeys(str(k) for k in (body.get("keys") or [])))[:60]
+        return {"sizes": media.probe_sizes(cfg, db(), keys)}
+
     @app.post("/api/media/download")
     def media_force_many(body: dict = Body(...)):
         """Download several media items (e.g. all of one post) regardless of size limit / policy."""
@@ -673,7 +709,7 @@ def create_app(cfg) -> FastAPI:
             "spent_total": round(sp["total"], 4), "spent_today": round(sp["today"], 4),
             "spent_month": round(sp["month"], 4),
             "budget": cfg["budget"], "halted": get_meta(conn, "halted"),
-            "running": jobs.running(cfg),
+            "running": _running_out(cfg),
             "last_daily": _row(r) if (r := conn.execute(
                 "SELECT * FROM job_runs WHERE job_key='daily' ORDER BY id DESC LIMIT 1").fetchone()) else None,
             "counts": {"tweets": q("SELECT COUNT(*) FROM tweets"), "bookmarks": q("SELECT COUNT(*) FROM bookmarks"),

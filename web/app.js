@@ -96,8 +96,11 @@
       <a href="#users" aria-current="${r.page === "users" || r.page === "user"}"><span class="ico">☺</span>推主</a>
       <a href="#${st.connected === false ? "setup" : "tasks"}" aria-current="${r.page === "tasks" || r.page === "costs" || r.page === "setup"}"><span class="ico">⟳</span>任务</a>`;
     document.getElementById("topbal").innerHTML = `余额 <b>${money(st.balance)}</b>`;
-    document.getElementById("runchip").innerHTML = st.running ? `<span class="running"><span class="spin"></span>${esc(jobName(st.running.name))}${st.running.step ? " · " + esc(stepName(st.running.step)) : ""}</span>` : "";
+    document.getElementById("runchip").innerHTML = runchipHtml(st.running);
   }
+  // top-right: the running job, and while media downloads, how many files of how many
+  const runchipHtml = r => r ? `<span class="running"><span class="spin"></span>${esc(jobName(r.name))}${r.step ? " · " + esc(stepName(r.step)) : ""}${r.media?.total
+    ? ` <span class="mono">${r.media.done}/${r.media.total}</span><span class="minibar" aria-hidden="true"><i style="width:${Math.round(100 * r.media.done / r.media.total)}%"></i></span>` : ""}</span>` : "";
   // ---- sidebar layout (stored on the server: same on every device)
   const SIDE = {
     all: ["◫", "全部"], bookmarks: ["★", "书签"], users: ["☺", "推主"], manual: ["⊕", "单独保存"], likes: ["♥", "喜欢"], mine: ["✎", "我的推文"],
@@ -168,6 +171,7 @@
     try {
       const [st, fo, tg] = await Promise.all([api("/api/status"), api("/api/folders"), api("/api/tags")]);
       const wasRunning = S.status?.running; S.status = st; S.folders = fo.folders; S.foldersMeta = fo; S.tags = tg; renderSide();
+      if (st.running?.step === "media" || (wasRunning && !st.running)) kickMedia();
       if (wasRunning && !st.running) { toast("任务完成"); if (S.route.page === "tasks") renderTasks(); if (S.route.page === "follow") renderFollow(); }
     } catch {}
   }
@@ -215,6 +219,26 @@
   const clampCls = t => t.length > LONG ? "ctext long" : "ctext full";
   const big = m => m.status === "skipped" && m.skip === "too_large";
   const dur = ms => ms ? `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}` : "";
+  // ---- media state on cards: downloaded or not, how big, a download button, live progress
+  const canDl = m => ["skipped", "failed"].includes(m.status) || (m.status === "pending" && m.skip !== "forced");
+  const queuedDl = m => m.status === "pending" && m.skip === "forced";
+  const sizeTxt = m => m.bytes ? (m.bytes_min ? "≥ " : "") + mb(m.bytes) : "";
+  function mstate(m) {
+    const [label, cls] = m.status === "done" ? ["已下载", "ok"] : queuedDl(m) ? ["排队下载", "q"] : m.status === "pending" ? ["等待下载", "q"]
+      : big(m) ? ["过大未下载", "warn"] : m.status === "skipped" ? ["未下载", "warn"] : m.status === "failed" ? ["下载失败", "bad"]
+      : m.status === "gone" ? ["X 上已删除", "bad"] : ["无法下载", "bad"];
+    const sz = sizeTxt(m);
+    return { label: label + (sz ? " · " + sz : ""), cls };
+  }
+  // one chip for a list of media (a grid card shows the post's first one): the first one not
+  // downloaded decides the label; the button downloads every one of them that can be
+  function mchip(list, showDone) {
+    const m = list.find(x => x.status !== "done") || list[0];
+    if (!m || (m.status === "done" && !showDone)) return "";
+    const st = mstate(m), todo = list.filter(canDl);
+    return `<span class="mchip ${st.cls}" data-mk="${esc(list.map(x => x.key).join(" "))}"><span class="mlabel">${esc(st.label)}</span>${todo.length
+      ? `<button class="mdl" data-forcekeys="${esc(todo.map(x => x.key).join(" "))}" title="从 X 的图片服务器下载，不花 API 钱">下载${todo.length > 1 ? " " + todo.length + " 个" : ""}</button>` : ""}<span class="mbar" hidden><i></i></span></span>`;
+  }
   // show "全文 ›" only on cards whose text is actually cut off
   const markOverflow = () => requestAnimationFrame(() => document.querySelectorAll("#cards.grid .card > .cbody > .ctext").forEach(p => {
     const more = p.nextElementSibling; if (more?.classList.contains("more")) more.hidden = p.scrollHeight <= p.clientHeight + 2; }));
@@ -246,19 +270,18 @@
         <p class="${clampCls(t.text)}">${esc(cardText(t.text))}</p><span class="more" hidden>全文 ›</span>
         ${quoteHtml(t.quoted)}${metaHtml(t)}${tagsHtml(t, false)}</div></article>`;
     const ratio = m.w && m.h ? `aspect-ratio:${m.w}/${Math.min(m.h, m.w * 2.2)}` : "aspect-ratio:4/5";
-    const missing = t.media.some(x => x.status !== "done");
     return `<article class="card" data-i="${i}" tabindex="0">
       <div class="thumb" style="${ratio}">${m.thumb ? `<img alt="${esc(m.alt || "")}" loading="lazy" src="${esc(thumbOf(m))}" style="height:100%;object-fit:cover">` : ""}
         ${t.bookmarked ? `<span class="star">★ 已收藏</span>` : ""}
         ${t.media.length > 1 ? `<span class="badge n">${t.media.length} 张</span>` : ""}
         ${m.type !== "photo" ? `<span class="badge play">▶</span>${m.duration_ms ? `<span class="badge dur">${dur(m.duration_ms)}</span>` : ""}` : ""}
-        ${missing ? `<span class="badge miss">${t.media.some(big) ? `过大未下载${t.media.find(big).bytes ? " · " + mb(t.media.find(big).bytes) : ""}` : m.status === "pending" ? "等待下载" : m.status === "skipped" ? "未下载" : "缺失"}</span>` : ""}</div>
+        ${mchip(t.media, m.type !== "photo")}</div>
       <div class="cbody">${t.text ? `<p class="${clampCls(t.text)}">${esc(cardText(t.text))}</p><span class="more" hidden>全文 ›</span>` : ""}${quoteHtml(t.quoted)}${metaHtml(t)}${tagsHtml(t, false)}</div></article>`;
   }
   function feedCard(t, i) {
     const n = t.media.length;
     const imgs = n ? `<div class="mgrid ${n === 1 ? "one" : ""}" data-i="${i}">${t.media.map((m, k) =>
-      `<div style="${n === 1 && m.w && m.h ? `aspect-ratio:${m.w}/${m.h};max-width:calc(72vh * ${(m.w / m.h).toFixed(4)})` : "aspect-ratio:1/1"}"><img alt="${esc(m.alt || "")}" loading="lazy" data-k="${k}" src="${esc(thumbOf(m) || "")}">${m.type !== "photo" ? `<span class="badge play">▶</span>` : ""}</div>`).join("")}</div>` : "";
+      `<div style="${n === 1 && m.w && m.h ? `aspect-ratio:${m.w}/${m.h};max-width:calc(72vh * ${(m.w / m.h).toFixed(4)})` : "aspect-ratio:1/1"}"><img alt="${esc(m.alt || "")}" loading="lazy" data-k="${k}" src="${esc(thumbOf(m) || "")}">${m.type !== "photo" ? `<span class="badge play">▶</span>` : ""}${mchip([m], m.type !== "photo")}</div>`).join("")}</div>` : "";
     const long = (t.text.match(/\n/g) || []).length > 12 || t.text.length > 700;
     return `<article class="card" data-fi="${i}">${imgs}<div class="cbody">
       ${metaHtml(t)}<p class="ctext ${long ? "clamp" : ""}">${esc(t.text)}</p>${long ? `<button class="linkish" data-expand>展开全文</button>` : ""}
@@ -304,7 +327,62 @@
       if (gridCols(box) !== M.n) layoutGrid(); else placeCards(box, items, S.items.length - items.length);
     } else box.insertAdjacentHTML("beforeend", cardsHtml(items, S.items.length - items.length));
     const tail = document.getElementById("tail"); if (tail) tail.innerHTML = tailHtml();
-    markOverflow();
+    markOverflow(); probeSizes();
+  }
+  function rerenderCard(i) {
+    const t = S.items[i], el = document.querySelector(`#cards article.card[data-i="${i}"], #cards article.card[data-fi="${i}"]`);
+    if (!t || !el) return;
+    const col = el.parentElement;
+    el.outerHTML = (el.dataset.fi != null ? feedCard : gridCard)(t, i);
+    if (col?.classList.contains("mcol")) { const c = [...col.parentElement.children].indexOf(col); if (c >= 0) M.h[c] = col.offsetHeight; }
+  }
+  // media rows that changed (key -> fields): update every post showing them, and the lightbox
+  function mediaChanged(map) {
+    const hit = new Set();
+    S.items.forEach((t, i) => { for (const m of [...t.media, ...(t.quoted?.media || [])]) if (map[m.key]) { Object.assign(m, map[m.key]); hit.add(i); } });
+    hit.forEach(rerenderCard);
+    if (S.lb && hit.has(S.lb.i)) renderLb();
+  }
+  function markQueued(keys) {
+    const ks = new Set(keys), map = {};
+    for (const t of S.items) for (const m of t.media) if (ks.has(m.key) && m.status !== "done") map[m.key] = { status: "pending", skip: "forced" };
+    mediaChanged(map);
+  }
+  // live download progress: a light in-memory poll, every second while something downloads
+  const MP = { since: 0, timer: null, busy: false, probed: new Set() };
+  function applyProgress(items) {
+    const live = new Map(items.map(x => [x.key, x]));
+    document.querySelectorAll("[data-mk]").forEach(el => {
+      const p = el.dataset.mk.split(" ").map(k => live.get(k)).find(Boolean); if (!p) return;
+      const bar = el.querySelector(".mbar"), lab = el.querySelector(".mlabel");
+      el.classList.add("dling"); el.querySelector(".mdl")?.remove();
+      if (bar) { bar.hidden = false; bar.classList.toggle("indet", !p.total); bar.firstElementChild.style.width = p.total ? Math.min(100, 100 * p.got / p.total).toFixed(1) + "%" : ""; }
+      if (lab) lab.textContent = `下载中 ${mb(p.got) || "0 KB"}${p.total ? " / " + mb(p.total) : ""}`;
+    });
+  }
+  async function pollMedia() {
+    if (MP.busy) return; MP.busy = true; clearTimeout(MP.timer); MP.timer = null;
+    let r;
+    try { r = await api(`/api/media/progress?since=${MP.since}`); } catch { MP.busy = false; return; }
+    MP.busy = false; MP.since = r.seq;
+    if (Object.keys(r.media).length) mediaChanged(r.media);
+    applyProgress(r.items);
+    if (S.status) S.status.running = r.running;
+    document.getElementById("runchip").innerHTML = runchipHtml(r.running);
+    const waiting = S.items.some(t => t.media.some(queuedDl));
+    if (r.active || (r.running && waiting)) MP.timer = setTimeout(pollMedia, document.hidden ? 4000 : 1000);
+  }
+  const kickMedia = () => { if (!MP.timer && !MP.busy) pollMedia(); };
+  // sizes of media not downloaded yet: asked once per item (a free HEAD request on the server)
+  async function probeSizes() {
+    const keys = [];
+    for (const t of S.items) for (const m of [...t.media, ...(t.quoted?.media || [])])
+      if (!m.bytes && ["skipped", "failed", "pending"].includes(m.status) && !MP.probed.has(m.key)) { MP.probed.add(m.key); keys.push(m.key); }
+    for (let k = 0; k < keys.length; k += 60) {
+      let r; try { r = await api("/api/media/sizes", { method: "POST", body: { keys: keys.slice(k, k + 60) } }); } catch { continue; }
+      const map = {}; for (const [key, n] of Object.entries(r.sizes)) map[key] = { bytes: n };
+      if (Object.keys(map).length) mediaChanged(map);
+    }
   }
   const tailHtml = () => S.loading ? `<span class="muted">加载中…</span>` : S.done && S.items.length ? `<span class="muted">到底了 · 共 ${S.items.length} 条</span>` : "";
 
@@ -412,7 +490,7 @@
       <div id="cards" class="${S.layout === "grid" ? "grid masonry" : "feed"}">${S.layout === "grid" ? "" : cardsHtml(S.items)}</div>${empty}
       <div id="tail" style="justify-self:center">${tailHtml()}</div></div>`;
     if (S.layout === "grid") layoutGrid();
-    markOverflow();
+    markOverflow(); probeSizes();
   }
 
 
@@ -900,14 +978,19 @@
     const t = S.items[S.lb.i]; if (!t) return closeLb();
     const n = t.media.length, k = Math.min(S.lb.k, Math.max(0, n - 1)), m = t.media[k];
     const what = m && m.type === "photo" ? "图片" : "视频";
-    const notDone = t.media.filter(x => x.status !== "done" && !(x.status === "pending" && x.skip === "forced"));
+    const notDone = t.media.filter(canDl);
     const allBtn = notDone.length > 1 ? `<button class="tool" data-forceall>下载这条的全部 ${notDone.length} 个</button>` : "";
-    const why = m && (m.skip === "policy" ? "按文件夹的设置没有下载" : m.status === "failed" ? "上次下载失败" : m.status === "pending" ? "还在等待下载" : "没有下载");
+    const why = m && (m.skip === "policy" ? "按文件夹的设置没有下载" : m.status === "failed" ? "上次下载失败" : m.status === "pending" ? "还在等待下载"
+      : m.status === "gone" ? "在 X 上已经删除，下载不到了" : m.status === "unsupported" ? "地址不在 X 的图片服务器上，没有下载" : "没有下载");
+    const szNote = m?.bytes ? `（${m.bytes_min ? "至少" : "约"} ${mb(m.bytes)}）` : "";
+    const dlBtn = m && canDl(m) ? `<button class="tool primary" data-forcedl="${esc(m.key)}">下载这个${what}${szNote}</button>` : "";
     const media = !m ? `<div class="textonly">${esc(t.text)}</div>`
-      : big(m) ? `<div class="textonly" style="font-size:14px;display:grid;gap:14px;justify-items:center;text-align:center">${m.thumb ? `<img alt="" src="${esc(m.thumb)}" style="max-height:50vh;opacity:.6">` : ""}<span>这个视频${m.bytes ? "约 " + mb(m.bytes) + "，" : ""}超过了大小上限，没有下载。</span><div class="row" style="justify-content:center"><button class="tool primary" data-forcedl="${esc(m.key)}">下载这个视频</button>${allBtn}</div><span class="muted" style="font-size:12px">上限在「抓取任务 → 其他设置」里改，调高后会自动补下。</span></div>`
-      : m.status !== "done" && m.skip === "forced" && m.status === "pending" ? `<div class="textonly" style="font-size:14px">这个${what}已排队，正在下载，完成后重新打开就能看。</div>`
+      : big(m) ? `<div class="textonly" style="font-size:14px;display:grid;gap:14px;justify-items:center;text-align:center">${m.thumb ? `<img alt="" src="${esc(m.thumb)}" style="max-height:50vh;opacity:.6">` : ""}<span>这个视频${m.bytes ? (m.bytes_min ? "至少 " : "约 ") + mb(m.bytes) + "，" : ""}超过了大小上限，没有下载。</span><div class="row" style="justify-content:center">${dlBtn}${allBtn}</div><span class="muted" style="font-size:12px">上限在「抓取任务 → 其他设置」里改，调高后会自动补下。</span></div>`
+      : queuedDl(m) ? `<div class="textonly" style="font-size:14px;display:grid;gap:14px;justify-items:center;text-align:center">${m.thumb ? `<img alt="" src="${esc(m.thumb)}" style="max-height:50vh;opacity:.6">` : ""}
+          <span class="mchip big q" data-mk="${esc(m.key)}"><span class="mlabel">这个${what}已排队${szNote}，轮到时开始下载</span><span class="mbar" hidden><i></i></span></span>
+          <span class="muted" style="font-size:12px">下载完成后这里会自动显示，不用刷新。</span></div>`
       : m.status !== "done" ? `<div class="textonly" style="font-size:14px;display:grid;gap:14px;justify-items:center;text-align:center">${m.thumb ? `<img alt="" src="${esc(m.thumb)}" style="max-height:50vh;opacity:.6">` : ""}<span>这个${what}${why}。</span>
-          <div class="row" style="justify-content:center"><button class="tool primary" data-forcedl="${esc(m.key)}">下载这个${what}</button>${allBtn}</div>
+          <div class="row" style="justify-content:center">${dlBtn}${allBtn}</div>
           <span class="muted" style="font-size:12px">从 X 的图片服务器下载，不花 API 钱；下载后一直保留。</span></div>`
       : m.type === "photo" ? `<img alt="${esc(m.alt || "")}" src="${esc(m.src)}">`
       : `<video src="${esc(m.src)}" controls autoplay playsinline ${m.type === "animated_gif" ? "loop muted" : ""} poster="${esc(m.thumb || "")}"></video>`;
@@ -917,7 +1000,7 @@
         <button class="lb-btn post prev" data-lbi="-1" ${S.lb.i === 0 ? "disabled" : ""}>上一条</button><button class="lb-btn post next" data-lbi="1">下一条</button></div>
       <aside class="lb-side"><button class="lb-close" data-lbclose aria-label="关闭">✕</button>
         ${metaHtml(t)}<p class="ctext">${esc(t.text)}</p>${quoteHtml(t.quoted)}${tagsHtml(t, true)}
-        <dl class="kv"><dt>发布</dt><dd>${full(t.created_at)}</dd><dt>推文 ID</dt><dd>${esc(t.id)}</dd>${m ? `<dt>尺寸</dt><dd>${m.w || "?"}×${m.h || "?"}${m.duration_ms ? " · " + dur(m.duration_ms) : ""}</dd>` : ""}</dl>
+        <dl class="kv"><dt>发布</dt><dd>${full(t.created_at)}</dd><dt>推文 ID</dt><dd>${esc(t.id)}</dd>${m ? `<dt>尺寸</dt><dd>${m.w || "?"}×${m.h || "?"}${m.duration_ms ? " · " + dur(m.duration_ms) : ""}</dd><dt>文件</dt><dd>${esc(mstate(m).label)}</dd>` : ""}</dl>
         <div class="tagedit"><span class="muted" style="font-size:12px">本地标签</span>
           <div class="tags">${(t.tags || []).map(g => `<span class="tag local"># ${esc(g.name)} <button class="untag" data-untag="${g.id}" aria-label="去掉标签 ${esc(g.name)}">×</button></span>`).join("")}</div>
           <div class="row" style="gap:6px"><input id="lb-tag" list="lb-tags" placeholder="输入标签，回车添加" aria-label="添加标签" autocomplete="off">
@@ -997,17 +1080,15 @@
       if (t.closest("[data-lbclose]") || t.matches("[data-lbbg]")) return closeLb();
       const lk = t.closest("[data-lbk]"); if (lk) { const n = S.items[S.lb.i].media.length; S.lb.k = (S.lb.k + Number(lk.dataset.lbk) + n) % n; return renderLb(); }
       const li = t.closest("[data-lbi]"); if (li) return lbStep(Number(li.dataset.lbi));
-      const fd = t.closest("[data-forcedl]"); if (fd) { fd.disabled = true; fd.textContent = "已排队…";
-        try { const r = await api(`/api/media/${encodeURIComponent(fd.dataset.forcedl)}/download`, { method: "POST" });
-          toast(r.started ? "开始下载，完成后刷新就能看" : "已排队，当前任务跑到下载媒体时会一起下");
-          const m = S.items[S.lb.i].media.find(x => x.key === fd.dataset.forcedl); if (m) { m.status = "pending"; m.skip = "forced"; } refreshStatus(); renderLb(); }
-        catch (err) { toast(err.message); fd.disabled = false; fd.textContent = "重试下载"; } return; }
-      const fa = t.closest("[data-forceall]"); if (fa) { const post = S.items[S.lb.i];
-        const keys = post.media.filter(x => x.status !== "done").map(x => x.key); fa.disabled = true; fa.textContent = "已排队…";
+      // download buttons: in the lightbox and on the cards (a card's button does not open it)
+      const fd = t.closest("[data-forcedl], [data-forceall], [data-forcekeys]"); if (fd) { e.stopPropagation();
+        const keys = fd.dataset.forcedl ? [fd.dataset.forcedl] : fd.dataset.forcekeys ? fd.dataset.forcekeys.split(" ")
+          : S.items[S.lb.i].media.filter(canDl).map(x => x.key);
+        const label = fd.textContent; fd.disabled = true; fd.textContent = "排队…";
         try { const r = await api("/api/media/download", { method: "POST", body: { keys } });
-          toast(r.started ? `开始下载 ${r.queued} 个，完成后重新打开就能看` : `已排队 ${r.queued} 个，当前任务跑到下载媒体时会一起下`);
-          post.media.forEach(x => { if (x.status !== "done") { x.status = "pending"; x.skip = "forced"; } }); refreshStatus(); renderLb(); }
-        catch (err) { toast(err.message); fa.disabled = false; fa.textContent = "重试下载"; } return; }
+          toast(r.started ? `开始下载 ${r.queued} 个，完成后会自动显示` : `已排队 ${r.queued} 个，当前任务跑到下载媒体时会一起下`);
+          markQueued(keys); refreshStatus(); kickMedia(); }
+        catch (err) { toast(err.message); fd.disabled = false; fd.textContent = label; } return; }
       const del = t.closest("[data-del]"); if (del) {
         if (del.dataset.confirm !== "1") { del.dataset.confirm = "1"; del.textContent = "确认删除？再点一次"; return; }
         await api("/api/tweets/" + del.dataset.del, { method: "DELETE" }); toast("已从本地删除，以后同步也不会再存"); S.items.splice(S.lb.i, 1); closeLb(); renderContent(); return; }
