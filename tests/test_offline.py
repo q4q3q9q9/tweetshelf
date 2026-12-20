@@ -2683,6 +2683,76 @@ conn.execute("""INSERT INTO sync_state(job_key,last_run_at) VALUES('folders',?)
 cfg.raw["folders"]["check_every_days"] = 0.5      # stored by an older version
 check("TS1 an older half-day value counts as daily", not folders_due(cfg, conn))
 
+
+# ---- P1 daily run: each part has its own switch and interval; every run is in the history ---
+import copy  # noqa: E402
+import xbackup.owned as owned_mod  # noqa: E402
+calls_p = []
+fakes = {"sync_bookmarks": lambda cli_, c_, cfg_: calls_p.append("bookmarks") or {"new": 2},
+         "sync_folders": lambda cli_, c_, cfg_, only=None: calls_p.append("folders") or {},
+         "sync_all_users": lambda cli_, c_, cfg_: calls_p.append("watch") or {},
+         "run_media": lambda c_, cfg_, **k: calls_p.append("media") or {"done": 3, "dedup": 1}}
+saved_p = {k: getattr(jobs_mod, k) for k in fakes}
+saved_so, saved_bal, saved_raw = owned_mod.sync_owned, XClient.balance, copy.deepcopy(cfg.raw)
+for k, v in fakes.items():
+    setattr(jobs_mod, k, v)
+owned_mod.sync_owned = lambda cli_, c_, cfg_, kind: calls_p.append(kind) or {"new": 1}
+XClient.balance = lambda self, record=True: 100.0
+conn.execute("DELETE FROM sync_state WHERE job_key LIKE 'part:%' OR job_key='folders'")
+set_meta(conn, "halted", None)
+for part, on, every in (("bookmarks", True, 1), ("folders", True, 3), ("watch", True, 1), ("likes", False, 1), ("mine", True, 2)):
+    cfg.raw[part]["enabled"] = on
+    cfg.raw[part][jobs_mod.EVERY_KEY[part]] = every
+cfg.base = cfg.raw
+conn.execute("DELETE FROM settings")
+
+
+def daily_calls():
+    calls_p.clear()
+    jobs_mod.run(cfg, "daily")
+    return list(calls_p)
+
+
+first = daily_calls()
+check("P1 first run: every part that is on (likes is off), then media",
+      first == ["bookmarks", "folders", "watch", "mine", "media"], first)
+second = daily_calls()
+check("P1 run again the same day: nothing is due, only media", second == ["media"], second)
+ago2 = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+conn.execute("UPDATE sync_state SET last_run_at=? WHERE job_key IN ('part:folders','part:mine')", (ago2,))
+third = daily_calls()
+check("P1 two days later: 'every 2 days' is due, 'every 3 days' is not", third == ["mine", "media"], third)
+last = conn.execute("SELECT summary_json FROM job_runs WHERE job_key='daily' ORDER BY id DESC").fetchone()[0]
+check("P1 the run's record says which parts ran and what media was downloaded",
+      json.loads(last)["parts"] == ["mine"] and json.loads(last)["media"] == {"done": 3, "dedup": 1}, last)
+calls_p.clear()
+jobs_mod.run(cfg, "folders")
+check("P1 the button runs a part even when it is not due, and counts as its last run",
+      calls_p == ["folders", "media"] and not jobs_mod.part_due(cfg, conn, "folders"), calls_p)
+calls_p.clear()
+jobs_mod.run(cfg, "media")
+row_m = conn.execute("SELECT status, est_cost_usd, summary_json FROM job_runs WHERE job_key='media' ORDER BY id DESC").fetchone()
+check("P1 a media-only run is in the run history too (free)",
+      row_m and row_m["status"] == "ok" and row_m["est_cost_usd"] == 0 and json.loads(row_m["summary_json"])["media"]["done"] == 3,
+      dict(row_m) if row_m else None)
+conn.execute("DELETE FROM sync_state WHERE job_key='part:folders'")
+conn.execute("""INSERT INTO sync_state(job_key,last_run_at) VALUES('folders',?)
+                ON CONFLICT(job_key) DO UPDATE SET last_run_at=excluded.last_run_at""", (datetime.now(timezone.utc).isoformat(),))
+check("P1 folders checked by an older version count as its last run", not jobs_mod.part_due(cfg, conn, "folders"))
+jr = lan.get("/api/jobs?limit=5").json()
+check("P1 jobs API: each part's switch, interval and whether it is due",
+      jr["parts"]["likes"] == {**jr["parts"]["likes"], "on": False} and jr["parts"]["mine"]["every"] == 2
+      and jr["parts"]["folders"]["due"] is False and "names" in jr, jr["parts"])
+bad = settings.save(conn, {"watch.every_days": 0})
+good = settings.save(conn, {"folders.enabled": False, "watch.every_days": 2})
+check("P1 settings: intervals are whole days from 1; part switches save",
+      "errors" in bad and good.get("saved") == {"folders.enabled": False, "watch.every_days": 2}, (bad, good))
+conn.execute("DELETE FROM settings")
+for k, v in saved_p.items():
+    setattr(jobs_mod, k, v)
+owned_mod.sync_owned, XClient.balance = saved_so, saved_bal
+cfg.raw = cfg.base = saved_raw
+
 print()
 failed = [n for n, ok in results if not ok]
 print(f"{len(results) - len(failed)}/{len(results)} passed")

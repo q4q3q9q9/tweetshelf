@@ -178,7 +178,7 @@ a { color: var(--accent); }
 /* ---------- panels (tasks / costs) */
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; display: grid; gap: 14px; min-width: 0; }
 .panel h3 { margin: 0; font-size: 15px; }
-.panel p.help { margin: -8px 0 0; color: var(--muted); font-size: 12.5px; max-width: 70ch; }
+.panel p.help { margin: -8px 0 0; color: var(--muted); font-size: 12.5px; }
 .panels { display: grid; gap: 16px; max-width: 980px; width: 100%; }
 .form { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px 16px; }
 .field { display: grid; gap: 4px; font-size: 13px; min-width: 0; }
@@ -327,3 +327,20 @@ details.wlist { display: grid; gap: 12px; }
 details.wlist > summary { cursor: pointer; font-size: 13px; font-weight: 500; padding: 6px 0; list-style-position: inside; }
 details.wlist > summary .muted { font-weight: 400; margin-left: 6px; }
 details.wlist[open] > summary { margin-bottom: 10px; }
+
+/* run panel: each part's state; click to jump to its settings */
+.parts { display: flex; flex-wrap: wrap; gap: 8px; }
+.partchip { display: inline-grid; gap: 2px; text-align: left; font: inherit; font-size: 12px; padding: 7px 12px; border-radius: 10px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--bg); color: var(--fg, inherit); }
+.partchip b { font-weight: 500; font-size: 13px; }
+.partchip span { color: var(--muted); }
+.partchip.on { border-color: color-mix(in srgb, var(--ok) 55%, var(--line)); }
+.partchip.on span { color: var(--ok); }
+.partchip.off b { color: var(--muted); }
+.partchip:hover, .partchip:focus-visible { border-color: var(--accent); }
+.parts.paused .partchip { opacity: .55; }
+.partrow { gap: 10px 14px; }
+.panel.flash { animation: panel-flash 1.4s ease-out; }
+@keyframes panel-flash { 0%, 35% { box-shadow: 0 0 0 2px var(--accent); } 100% { box-shadow: 0 0 0 2px transparent; } }
+@media (prefers-reduced-motion: reduce) { .panel.flash { animation: none; } }
+table.runs td.upd { font-size: 12px; line-height: 1.6; min-width: 260px; }

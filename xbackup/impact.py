@@ -196,14 +196,11 @@ def preview(cfg, conn, changes: dict) -> dict:
                        + (f"。{est['note']}" if est.get("note") else ""))
             continue
         if key == "action:daily":
-            from .jobs import folders_due
-            parts = {}
-            if cur["bookmarks.enabled"]:
-                parts["action:bookmarks"] = True
-            if folders_due(cfg, conn):
-                parts["action:folders"] = True
-            parts["action:users"] = True
-            parts.update({f"action:{k}": True for k in ("likes", "mine") if cur[f"{k}.enabled"]})
+            from .jobs import daily_parts
+            # the parts that are switched on and due, as the run itself decides
+            names = {"bookmarks": "action:bookmarks", "folders": "action:folders", "watch": "action:users",
+                     "likes": "action:likes", "mine": "action:mine"}
+            parts = {names[p_]: True for p_ in daily_parts(cfg, conn)}
             for i in preview(cfg, conn, parts)["items"]:       # one run: a day's share is paid once
                 items.append({**i, "once_usd": round(i["once_usd"] + i["daily_usd"], 3), "daily_usd": 0.0})
             continue
@@ -453,6 +450,14 @@ def preview(cfg, conn, changes: dict) -> dict:
             add("单价", detail="只影响本地估算，不影响实际扣费")
         elif key.startswith("budget."):
             add("费用闸门", detail="只决定什么时候停下，不会增加花费")
+        elif key.endswith("every_days"):
+            what = {"bookmarks.every_days": "全部书签", "watch.every_days": "推主", "likes.every_days": "喜欢",
+                    "mine.every_days": "我的推文", "folders.check_every_days": "文件夹"}.get(key, key)
+            add(f"{what}：每 {new} 天同步一次", detail="随每日同步进行；每次只读上次以来的新内容，间隔长一次读得多，总花费基本不变")
+        elif key in ("folders.enabled", "watch.enabled"):
+            what = "检查 X 书签文件夹" if key == "folders.enabled" else "抓推主的新推文"
+            add(f"每日同步{'开始' if new else '不再'}{what}",
+                detail=("按各项设置收费，保存前的预估见对应按钮" if new else "这部分不再自动花钱；已存的保留，也可以随时手动运行"))
         elif key == "auth.redirect_uri":
             add("授权回调地址", detail="只用于重新授权 X，不花钱；必须和开发者后台登记的一致")
         else:

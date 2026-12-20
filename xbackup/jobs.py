@@ -172,14 +172,55 @@ def backup_db(cfg) -> str:
     return str(dest)
 
 
-def folders_due(cfg, conn) -> bool:
-    row = conn.execute("SELECT last_run_at FROM sync_state WHERE job_key='folders'").fetchone()
-    # checked by the daily run, so never more often than daily (older versions allowed 0.5)
-    every = max(1.0, float(cfg["folders"].get("check_every_days") or 1))
-    if row is None or not row["last_run_at"]:
+# Parts of the daily run, in order. Each has its own switch (<part>.enabled) and interval in
+# whole days; the schedule's switch and time start the run itself.
+PARTS = ("bookmarks", "folders", "watch", "likes", "mine")
+EVERY_KEY = {"bookmarks": "every_days", "folders": "check_every_days", "watch": "every_days",
+             "likes": "every_days", "mine": "every_days"}
+PART_ON_BY_DEFAULT = {"folders", "watch"}     # what older versions always ran
+
+
+def part_on(cfg, part: str) -> bool:
+    return bool((cfg.raw.get(part) or {}).get("enabled", part in PART_ON_BY_DEFAULT))
+
+
+def part_every(cfg, part: str) -> int:
+    # the daily run checks it, so never more often than daily (older versions allowed 0.5)
+    try:
+        return max(1, round(float((cfg.raw.get(part) or {}).get(EVERY_KEY[part]) or 1)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def part_last_run(conn, part: str) -> str | None:
+    row = conn.execute("SELECT last_run_at FROM sync_state WHERE job_key=?", (f"part:{part}",)).fetchone()
+    if not row and part == "folders":        # recorded under this name before parts existed
+        row = conn.execute("SELECT last_run_at FROM sync_state WHERE job_key='folders'").fetchone()
+    return row["last_run_at"] if row else None
+
+
+def part_due(cfg, conn, part: str) -> bool:
+    last = part_last_run(conn, part)
+    if not last:
         return True
-    last = datetime.fromisoformat(row["last_run_at"].replace("Z", "+00:00"))
-    return datetime.now(timezone.utc) - last >= timedelta(days=every) - timedelta(hours=1)
+    last_dt = datetime.fromisoformat(last.replace("Z", "+00:00"))
+    # an hour of slack: a run that started a little later yesterday is still due today
+    return datetime.now(timezone.utc) - last_dt >= timedelta(days=part_every(cfg, part)) - timedelta(hours=1)
+
+
+def mark_part(conn, part: str) -> None:
+    conn.execute("""INSERT INTO sync_state(job_key,last_run_at,last_status) VALUES(?,?,'ok')
+                    ON CONFLICT(job_key) DO UPDATE SET last_run_at=excluded.last_run_at, last_status='ok'""",
+                 (f"part:{part}", now()))
+
+
+def daily_parts(cfg, conn) -> list[str]:
+    """The parts today's run does: switched on and due."""
+    return [p for p in PARTS if part_on(cfg, p) and part_due(cfg, conn, p)]
+
+
+def folders_due(cfg, conn) -> bool:
+    return part_due(cfg, conn, "folders")
 
 
 def run(cfg, name: str, conn=None, *, _slot: int | None = None, **kw) -> dict:
@@ -199,7 +240,9 @@ def run(cfg, name: str, conn=None, *, _slot: int | None = None, **kw) -> dict:
         out: dict = {}
         if name == "media":
             CURRENT["step"] = "media"
+            started = now()
             out["media"] = run_media(conn, cfg)
+            _record_free(conn, "media", started, out)
             return out
         if name == "import":
             # reading the zip costs nothing; only the optional fill-in below calls the API
@@ -210,7 +253,9 @@ def run(cfg, name: str, conn=None, *, _slot: int | None = None, **kw) -> dict:
                                            echo=lambda *_: None)
             if not kw.get("fill"):
                 CURRENT["step"] = "media"
+                started = now()
                 out["media"] = run_media(conn, cfg)
+                _record_free(conn, "import", started, out)
                 return out
             name = "likes-fill"
         halt = None
@@ -231,8 +276,8 @@ def run(cfg, name: str, conn=None, *, _slot: int | None = None, **kw) -> dict:
                     raise
                 out["media"] = {"error": f"{type(e).__name__}: {e}"[:500]}
                 log.error(kv("media.failed_after_halt", job=name, error=out["media"]["error"]))
+            _note_media(conn, name, out["media"])      # what was downloaded, in the run's record
             if halt is not None:
-                _note_media(conn, name, out["media"])
                 raise halt
         return out
     finally:
@@ -250,8 +295,15 @@ def run(cfg, name: str, conn=None, *, _slot: int | None = None, **kw) -> dict:
             release(fd)
 
 
+def _record_free(conn, key: str, started: str, out: dict) -> None:
+    """A run that calls no paid API (media only, reading an archive) in the run history too."""
+    conn.execute("""INSERT INTO job_runs(job_key,started_at,finished_at,status,est_cost_usd,summary_json)
+                    VALUES(?,?,?,?,0,?)""",
+                 (key, started, now(), "ok", json.dumps(out, ensure_ascii=False, default=str)))
+
+
 def _note_media(conn, name: str, media: dict) -> None:
-    """Add the media step's result to the halted run's record (shown in the job history)."""
+    """Add the media step's result to the run's record (shown in the run history)."""
     row = conn.execute("SELECT id, summary_json FROM job_runs WHERE job_key=? ORDER BY id DESC LIMIT 1",
                        (name,)).fetchone()
     if row:
@@ -263,21 +315,27 @@ def _note_media(conn, name: str, media: dict) -> None:
 
 def _paid(cfg, conn, name: str, out: dict, kw: dict) -> None:
     """The part of a job that calls the X API (one job_runs row)."""
+    # a daily run does the parts that are switched on and due; the buttons run one part anyway
+    parts = daily_parts(cfg, conn) if name == "daily" else []
     with job(cfg, conn, name) as (cli, s):
-        # daily runs only sync all bookmarks when the user turned that on; the explicit
-        # "只同步书签" button always runs
-        if name == "bookmarks" or (name == "daily" and cfg["bookmarks"].get("enabled")):
+        if name == "daily":
+            s["parts"] = parts
+        if name == "bookmarks" or "bookmarks" in parts:
             CURRENT["step"] = "bookmarks"
             s["bookmarks"] = sync_bookmarks(cli, conn, cfg)
-        elif name == "daily":
-            s["bookmarks"] = "off"
-        if name == "folders" or (name == "daily" and folders_due(cfg, conn)):
+            mark_part(conn, "bookmarks")
+        if (name == "folders" and not kw.get("only")) or "folders" in parts:
             CURRENT["step"] = "folders"
             cli.job_key = name
+            s["folders"] = sync_folders(cli, conn, cfg)
+            mark_part(conn, "folders")
+        elif name == "folders":
+            CURRENT["step"] = "folders"
             s["folders"] = sync_folders(cli, conn, cfg, only=kw.get("only"))
-        if name in ("daily", "users"):
+        if name == "users" or "watch" in parts:
             CURRENT["step"] = "accounts"
             s["users"] = sync_all_users(cli, conn, cfg)
+            mark_part(conn, "watch")
         if name == "user":
             CURRENT["step"] = "account"
             s["user"] = sync_user(cli, conn, cfg, kw["user_id"])
@@ -287,14 +345,16 @@ def _paid(cfg, conn, name: str, out: dict, kw: dict) -> None:
         if name == "folder-fetch":
             CURRENT["step"] = "folders"
             s["folder_fetch"] = fetch_held(cli, conn, kw["folder_id"], kw["ids"])
-        if name == "likes" or (name == "daily" and cfg["likes"].get("enabled")):
+        if name == "likes" or "likes" in parts:
             from .owned import sync_owned
             CURRENT["step"] = "likes"
             s["likes"] = sync_owned(cli, conn, cfg, "like")
-        if name == "mine" or (name == "daily" and cfg["mine"].get("enabled")):
+            mark_part(conn, "likes")
+        if name == "mine" or "mine" in parts:
             from .owned import sync_owned
             CURRENT["step"] = "mine"
             s["mine"] = sync_owned(cli, conn, cfg, "mine")
+            mark_part(conn, "mine")
         if name == "likes-fill":
             from .owned import fill_partial
             CURRENT["step"] = "likes-fill"

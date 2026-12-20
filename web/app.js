@@ -481,9 +481,9 @@
       <p class="help" style="margin:0">这里是你自己账号点过的喜欢。X 从 2024 年 6 月起把所有人的喜欢都设为私密，所以只能读你自己的，别人的读不到。
         在「抓取任务」里可以打开每天同步；更早的喜欢可以从 X 的数据导出压缩包免费导入。</p>
       ${c.likes_partial ? `<div class="row"><span class="muted" style="font-size:12px">${c.likes_partial} 条来自压缩包，只有文字（没有作者和图片）</span><span style="flex:1"></span><button class="tool" id="likes-fill">补全它们…</button></div>` : ""}
-      <div class="row"><a class="tool" href="#tasks" data-goto="owned" style="text-decoration:none">同步设置</a><a class="tool" href="#tasks" data-goto="import" style="text-decoration:none">导入压缩包</a></div></section>`;
+      <div class="row"><a class="tool" href="#tasks" data-goto="likes" style="text-decoration:none">同步设置</a><a class="tool" href="#tasks" data-goto="import" style="text-decoration:none">导入压缩包</a></div></section>`;
     return `<section class="panel" style="gap:8px"><p class="help" style="margin:0">你自己发的推文（不含转推）。在「抓取任务」里可以打开每天同步；以前的推文从 X 的数据导出压缩包导入最省钱（免费，图片视频也在包里）。</p>
-      <div class="row"><a class="tool" href="#tasks" data-goto="owned" style="text-decoration:none">同步设置</a><a class="tool" href="#tasks" data-goto="import" style="text-decoration:none">导入压缩包</a></div></section>`;
+      <div class="row"><a class="tool" href="#tasks" data-goto="mine" style="text-decoration:none">同步设置</a><a class="tool" href="#tasks" data-goto="import" style="text-decoration:none">导入压缩包</a></div></section>`;
   }
 
   function renderContent() {
@@ -677,7 +677,7 @@
   const watchOpen = n => store.get("watchOpen", null) ?? n <= WATCH_FOLD;
   async function renderTasks() {
     const box = document.getElementById("content");
-    const [cfg, watch, jobs, fo, files] = await Promise.all([api("/api/settings"), api("/api/watch"), api("/api/jobs?limit=12"), api("/api/folders"), api("/api/import/files").catch(() => [])]);
+    const [cfg, watch, jobs, fo, files] = await Promise.all([api("/api/settings"), api("/api/watch"), api("/api/jobs?limit=1"), api("/api/folders"), api("/api/import/files").catch(() => [])]);
     IMP.files = files;
     S.settings = cfg;
     const st = S.status || {};
@@ -688,26 +688,36 @@
     const modes = [["now", "从现在开始（不回溯）"], ["count", "最近 N 条"], ["months", "最近 N 个月"], ["all", "全部 · 省钱（只翻最近一段）"], ["all-max", "全部 · 完整（全量搜索，只为要的付费）"]];
     const modeHelp = `省钱模式按时间线翻，X 只翻最近约 800 条动态（转推、回复也占名额）就停，爱回复、爱转推的人可能只剩几条原创。完整模式用 X 的全量搜索，一直能找到开号时，并且按每个推主的「转推 / 回复 / 引用」开关让 X 先过滤，不要的不收钱。`;
     const running = st.running;
+    const parts = jobs.parts || {};
+    const every = k => esc(Math.max(1, Math.round(cfg[k] || 1)));
+    // one part of the daily run: its own switch and interval, a button to run it now, when it last ran
+    const partRow = (part, everyKey, label, run, runLabel) => `<div class="row partrow">${chk(part + ".enabled", label)}
+      <label class="field inline"><span>每</span><input data-key="${everyKey}" type="number" min="1" max="60" step="1" value="${every(everyKey)}" aria-label="${label}：隔几天一次" style="width:4.5em"><span>天一次</span></label>
+      <button class="tool" data-run="${run}" ${running ? "disabled" : ""}>${runLabel}</button>
+      <span class="muted" style="font-size:12px">上次 ${ago(parts[part]?.last_run)}</span></div>`;
+    const PART_UI = [["bookmarks", "全部书签", "bookmarks"], ["folders", "书签文件夹", "folders"], ["watch", "推主", "watch"], ["likes", "喜欢", "likes"], ["mine", "我的推文", "mine"]];
+    const auto = cfg["schedule.enabled"];
+    const chip = ([part, label, jump]) => { const p = parts[part] || {};
+      const state = !p.on ? "关" : p.every === 1 ? "每天" : `每 ${p.every} 天`;
+      return `<button class="partchip ${p.on ? "on" : "off"}" data-jump="${jump}" title="去设置「${label}」"><b>${label}</b><span>${state}${p.on && !p.due ? " · 今天不到期" : ""}</span></button>`; };
     box.innerHTML = `<div class="panels">
       ${tokenBanner()}
       ${st.halted ? `<div class="banner">抓取已暂停：${esc(st.halted)} <button class="tool" id="resume">调整上限后恢复抓取</button></div>` : ""}
 
       ${st.held?.posts ? `<div class="banner">文件夹里有 ${st.held.posts} 条还没存的推文在等你确认，全部抓取约 $${st.held.usd.toFixed(2)}。在下面的「X 书签文件夹」里决定抓不抓。</div>` : ""}
 
-      <section class="panel" data-panel="schedule"><h3>运行</h3>
-        <p class="help">每天到点自动按顺序跑：书签 → X 书签文件夹 → 推主 → 喜欢与我的推文 → 下载媒体。文件夹可以隔几天才检查一次（读清单免费，只是慢）。也可以手动立刻跑某一项。</p>
-        <div class="row">${chk("schedule.enabled", "每天自动同步")}<label class="field" style="grid-template-columns:auto auto;align-items:center;gap:8px"><span>时间</span><input data-key="schedule.daily_time" type="time" value="${esc(cfg["schedule.daily_time"])}"></label>
-          <label class="field inline"><span>文件夹每</span><input data-key="folders.check_every_days" type="number" min="1" max="60" step="1" value="${esc(Math.max(1, Math.round(cfg["folders.check_every_days"] || 1)))}" aria-label="隔几天检查一次文件夹" style="width:4.5em"><span>天检查一次</span></label>
+      <section class="panel" data-panel="schedule" id="p-schedule"><h3>运行</h3>
+        <p class="help">总开关打开后，每天到点按顺序跑下面打开了、并且到了间隔的部分，最后下载媒体。每一项的开关和频率在它自己的设置里，点下面的标签可以跳过去。</p>
+        <div class="row">${chk("schedule.enabled", "每天自动同步")}<label class="field inline"><span>时间</span><input data-key="schedule.daily_time" type="time" value="${esc(cfg["schedule.daily_time"])}"></label>
           <button class="tool primary" data-save="schedule">保存</button></div>
-        <div class="row">${[["daily", "立即全部同步"], ["bookmarks", "同步全部书签"], ["folders", "只检查文件夹"], ["users", "只抓推主"], ["likes", "同步喜欢"], ["mine", "同步我的推文"], ["media", "只下载媒体"]].map(([k, t]) => `<button class="tool" data-run="${k}" ${running ? "disabled" : ""}>${t}</button>`).join("")}
-          ${running ? `<span class="running"><span class="spin"></span>正在运行：${esc(jobName(running.name))}</span>` : ""}</div>
-        <div class="tablewrap"><table><thead><tr><th>开始</th><th>任务</th><th>结果</th><th class="num">估算花费</th><th class="num">余额</th><th>备注</th></tr></thead><tbody>
-          ${jobs.runs.map(r => `<tr><td class="mono">${full(r.started_at)}</td><td>${esc(jobName(r.job_key) || r.job_key)}</td>
-            <td>${r.status === "ok" ? `<span class="pill ok">完成</span>` : r.status === "running" ? `<span class="pill dim">运行中</span>` : `<span class="pill bad">${r.status === "halted" ? "被闸门停止" : "出错"}</span>`}</td>
-            <td class="num">${money3(r.est_cost_usd)}</td><td class="num">${money(r.balance_after)}</td><td class="wrap muted" style="font-size:12px">${esc(r.error || summarize(r.summary_json))}</td></tr>`).join("") || `<tr><td colspan="6" class="muted">还没有运行记录</td></tr>`}
-        </tbody></table></div></section>
+        <div class="parts ${auto ? "" : "paused"}">${PART_UI.map(chip).join("")}<button class="partchip on" data-jump="adv" title="去设置媒体"><b>下载媒体</b><span>每次同步后</span></button></div>
+        ${auto ? "" : `<p class="help" style="margin:0">总开关关着：上面这些都不会自动运行，只能手动。</p>`}
+        <div class="row"><button class="tool" data-run="daily" ${running ? "disabled" : ""}>立即全部同步</button><button class="tool" data-run="media" ${running ? "disabled" : ""}>只下载媒体</button>
+          ${running ? `<span class="running"><span class="spin"></span>正在运行：${esc(jobName(running.name))}</span>` : ""}<span style="flex:1"></span><a class="linkish" href="#costs">运行记录和费用 ›</a></div></section>
 
-      <section class="panel"><h3>推主抓取</h3>
+      <section class="panel" data-panel="watch" id="p-watch"><h3>推主抓取</h3>
+        ${partRow("watch", "watch.every_days", "每日同步时抓推主的新推文", "users", "立即抓全部推主")}
+        <div class="row" style="margin-top:-6px"><button class="tool primary" data-save="watch">保存</button></div>
         <p class="help">想从关注的人里挑？<a href="#follow">去关注列表勾选 ›</a>　也可以直接输入 @用户名、主页链接、推文链接或数字 ID。本地已经有的推主不花钱；没有的要查一次资料，约 $0.01。</p>
         <div class="row"><div class="field" style="flex:1 1 260px"><input id="w-target" placeholder="@用户名 / x.com/... / 数字 ID" aria-label="要添加的推主"></div><button class="tool" id="w-find">查找</button></div>
         <div id="w-cand">${T.cand ? candHtml(modes) : ""}</div>
@@ -731,9 +741,10 @@
         <p class="help">默认什么都不抓。两种方式可以单用，也可以一起用：<br>
           <b>按 X 书签文件夹抓</b>：下面每个文件夹选「下载」或「只存文字」才会抓。读文件夹清单免费，只为还没存的推文付费。文件夹是 X Premium 的功能。<br>
           <b>同步全部书签</b>：读 X 的书签总列表，能补上不在任何文件夹里的书签，但只看得到最近 800 条（第一次有花费，保存前会显示预估）。打开后，设成「跳过」的文件夹里的书签也会存下文字；图片和视频仍按各文件夹的设置。</p>
-        <div class="row">${chk("bookmarks.enabled", "每天同步全部书签")}</div>
+        ${partRow("bookmarks", "bookmarks.every_days", "同步全部书签", "bookmarks", "立即同步全部书签")}
         <div class="form" data-unfiled style="${cfg["bookmarks.enabled"] ? "" : "display:none"}">${sel("folders.unfiled_policy", "不在任何文件夹的书签：图片和视频", pol)}</div>
-        <h4 class="sub">X 书签文件夹</h4>
+        <h4 class="sub" id="p-folders">X 书签文件夹</h4>
+        ${partRow("folders", "folders.check_every_days", "检查 X 书签文件夹", "folders", "立即检查文件夹")}
         <p class="help sub">读文件夹清单免费，抓推文内容收费。一次检查里，所有文件夹合计最多自动抓下面设置的条数；放不下的文件夹先不抓，显示预计费用等你确认。上次检查：${ago(fo.last_check)}。<br>第一次会把每个文件夹的清单读到底，X 有频率限制，书签多时要等几十分钟；之后读到没有新内容的一页就停。也可以点「导入链接」粘贴推文链接，按这个文件夹的设置保存。</p>
         <div class="tablewrap"><table><thead><tr><th>文件夹</th><th>媒体</th><th class="num">已知</th><th class="num">已存</th><th>上次检查</th><th></th></tr></thead><tbody>
           ${fo.folders.map(f => `<tr><td>${esc(f.name)}</td><td><select data-fpol="${esc(f.folder_id)}" aria-label="${esc(f.name)} 的下载方式">${pol.map(([v, t]) => `<option value="${v}" ${f.media_policy === v ? "selected" : ""}>${t}</option>`).join("")}</select></td>
@@ -743,12 +754,17 @@
         <div class="form">${inp("folders.confirm_above", "每次检查最多自动抓多少条新推文", "number", 'step="1" min="1"')}${sel("folders.default_policy", "新出现的文件夹默认", pol)}</div>
         <div class="row"><button class="tool primary" data-save="bookmarks">保存</button></div></section>
 
-      <section class="panel" data-panel="owned" id="p-owned"><h3>喜欢与我的推文</h3>
-        <p class="help">都只能读你自己的账号：X 从 2024 年 6 月起把所有人的喜欢设为私密，别人的喜欢读不到。第一次同步会读 X 给得出的全部（有花费，保存前显示预估），之后每天只读新的。
-          更早的内容用下面的「导入 X 数据导出」免费导入，导入后同步只为新的付费。${(st.missing_scopes || []).includes("like.read") ? `<br><span class="warn-text">你的授权缺少 like.read，喜欢读不了：<a href="#setup">去重新授权</a></span>` : ""}</p>
-        <div class="row">${chk("likes.enabled", "每天同步我的喜欢")}${chk("mine.enabled", "每天同步我发的推文")}</div>
+      <section class="panel" data-panel="likes" id="p-likes"><h3>喜欢</h3>
+        <p class="help">只能读你自己账号的喜欢：X 从 2024 年 6 月起把所有人的喜欢设为私密，别人的读不到。第一次同步会读 X 给得出的全部（约 800 条，有花费，保存前显示预估），之后只读新的。
+          更早的喜欢用下面的「导入 X 数据导出」免费导入。${(st.missing_scopes || []).includes("like.read") ? `<br><span class="warn-text">你的授权缺少 like.read，喜欢读不了：<a href="#setup">去重新授权</a></span>` : ""}</p>
+        ${partRow("likes", "likes.every_days", "同步我的喜欢", "likes", "立即同步喜欢")}
         <div class="form">${sel("likes.media_policy", "喜欢里的图片和视频", pol)}</div>
-        <div class="row"><button class="tool primary" data-save="owned">保存</button></div></section>
+        <div class="row"><button class="tool primary" data-save="likes">保存</button></div></section>
+
+      <section class="panel" data-panel="mine" id="p-mine"><h3>我的推文</h3>
+        <p class="help">你自己发的推文（不含转推），图片和视频一起保存。第一次同步会读 X 给得出的全部（约 3200 条，有花费，保存前显示预估），之后只读新的。更早的推文用下面的「导入 X 数据导出」免费导入。</p>
+        ${partRow("mine", "mine.every_days", "同步我发的推文", "mine", "立即同步我的推文")}
+        <div class="row"><button class="tool primary" data-save="mine">保存</button></div></section>
 
       ${importPanel()}
 
@@ -757,12 +773,7 @@
         <div class="form">${inp("budget.total_usd", "累计花费上限（$）", "number", 'step="0.5" min="0"')}${inp("budget.min_balance_usd", "余额低于此值时停止（$）", "number", 'step="0.5" min="0"')}${inp("budget.daily_usd", "每天花费上限（$，0 为不限）", "number", 'step="0.1" min="0"')}</div>
         <div class="row"><button class="tool primary" data-save="budget">保存</button></div></section>
 
-      <section class="panel"><h3>X 账号与凭据</h3>
-        <p class="help">开发者凭据、账号授权、回调地址和故障检查都在「连接 X」页。</p>
-        <div class="row"><a class="tool" href="#setup">打开「连接 X」</a>
-          <span class="muted" style="font-size:12px">${st.token_error ? `上次错误：${esc(st.token_error)}` : st.connected === false ? "还没连接" : "当前连接正常"}</span></div></section>
-
-      <section class="panel" data-panel="adv"><h3>其他设置</h3>
+      <section class="panel" data-panel="adv" id="p-adv"><h3>其他设置</h3>
         <div class="form">${sel("watch.default_backfill", "添加推主时默认回溯", modes)}${inp("watch.default_value", "默认 N（条或月）", "number", 'min="1"')}
           ${inp("bookmarks.first_page_size", "书签增量第一页条数（0 = 自动）", "number", 'min="0" max="100"')}${inp("bookmarks.stop_after_known", "连续遇到几条已存就停", "number", 'min="1" max="50"')}
           ${inp("media.max_video_mb", "视频大小上限（MB，0 为不限）", "number", 'min="0"')}</div>
@@ -842,22 +853,40 @@
     ? `<br><span class="warn-text">旧版没翻到底；勾选后再应用一次「全部 · 完整」，会从已存最旧的那条往前搜</span>` : "";
   const W = { pick: {}, mode: null, value: null };
   const modeLabel = (m, v) => ({ now: "从现在开始", count: `最近 ${v} 条`, months: `最近 ${v} 个月`, all: "全部 · 省钱", "all-max": "全部 · 完整" }[m] || "—");
-  function summarize(js) {
-    if (!js) return "";
-    try { const s = JSON.parse(js), bits = [];
-      if (s.bookmarks) bits.push(`书签 +${s.bookmarks.new}`);
-      if (s.folders && typeof s.folders === "object") bits.push(`文件夹 +${Object.values(s.folders).reduce((a, f) => a + (f.new || 0), 0)}`);
-      const held = s.folders && typeof s.folders === "object" ? Object.values(s.folders).reduce((a, f) => a + (f.held || 0), 0) : 0;
-      if (held) bits.push(`${held} 条等你确认费用`);
-      if (s.folder_fetch) bits.push(`「${s.folder_fetch.folder}」新抓 ${s.folder_fetch.fetched || 0} · 拿不到 ${s.folder_fetch.unavailable || 0}`);
-      if (s.users) bits.push(`推主 ${Object.keys(s.users).length} 个`);
-      if (s.folder_import) bits.push(`导入「${s.folder_import.folder}」${s.folder_import.pasted} 条 · 新抓 ${s.folder_import.fetched || 0} · 拿不到 ${s.folder_import.unavailable || 0}`);
-      if (s.likes) bits.push(`喜欢 +${s.likes.new}`);
-      if (s.mine) bits.push(`我的推文 +${s.mine.new}`);
-      if (s.likes_fill) bits.push(`补全喜欢 ${s.likes_fill.fetched ?? s.likes_fill.got ?? ""}`);
-      if (s.user) bits.push(`推主 +${(s.user.incremental?.kept || 0) + (s.user.backfill?.kept || 0)}`);
-      return bits.join(" · "); } catch { return ""; }
+  // what one run changed, one line per kind, with counts (names from /api/jobs)
+  function runDetail(r, names) {
+    let s; try { s = JSON.parse(r.summary_json || "{}"); } catch { return []; }
+    const out = [], fn = names?.folders || {}, un = names?.users || {}, n = v => Number(v) || 0;
+    if (s.bookmarks && typeof s.bookmarks === "object") out.push(`全部书签：新增 ${n(s.bookmarks.new)} 条`);
+    if (s.folders && typeof s.folders === "object") {
+      const fs = Object.entries(s.folders).filter(([, f]) => f && typeof f === "object");
+      const got = fs.filter(([, f]) => n(f.fetched)).map(([id, f]) => `「${fn[id] || id}」${n(f.fetched)}`);
+      const held = fs.reduce((a, [, f]) => a + n(f.held), 0), listed = fs.reduce((a, [, f]) => a + n(f.new), 0);
+      out.push(`书签文件夹：检查 ${fs.length} 个，${got.length ? "新存 " + got.join("、") : "没有新存的推文"}${listed ? `（清单里新出现 ${listed} 条）` : ""}${held ? `，${held} 条等你确认费用` : ""}`);
+    }
+    if (s.users && typeof s.users === "object") {
+      const us = Object.entries(s.users), kept = ([, u]) => n(u?.incremental?.kept) + n(u?.backfill?.kept);
+      const got = us.filter(u => kept(u)).sort((a, b) => kept(b) - kept(a));
+      const errs = us.filter(([, u]) => u?.error).length;
+      out.push(`推主：检查 ${us.length} 个，${got.length ? `${got.length} 个有新推文共 ${got.reduce((a, u) => a + kept(u), 0)} 条（${got.slice(0, 6).map(u => "@" + (un[u[0]] || u[0]) + " " + kept(u)).join("、")}${got.length > 6 ? " 等" : ""}）` : "没有新推文"}${errs ? `，${errs} 个出错` : ""}`);
+    }
+    if (s.user) out.push(`单个推主：新存 ${n(s.user.incremental?.kept) + n(s.user.backfill?.kept)} 条`);
+    if (s.likes) out.push(`喜欢：新增 ${n(s.likes.new)} 条`);
+    if (s.mine) out.push(`我的推文：新增 ${n(s.mine.new)} 条`);
+    if (s.likes_fill) out.push(`补全喜欢：${n(s.likes_fill.fetched ?? s.likes_fill.got)} 条`);
+    if (s.folder_fetch) out.push(`「${s.folder_fetch.folder}」待确认的：新存 ${n(s.folder_fetch.fetched)} 条，拿不到 ${n(s.folder_fetch.unavailable)} 条`);
+    if (s.folder_import) out.push(`导入到「${s.folder_import.folder}」：${n(s.folder_import.pasted)} 条，新存 ${n(s.folder_import.fetched)} 条，拿不到 ${n(s.folder_import.unavailable)} 条`);
+    if (s.import) out.push(`导入压缩包：${["likes", "mine"].filter(k => s.import[k]).map(k => `${k === "likes" ? "喜欢" : "推文"} ${n(s.import[k].new)} 条新的`).join("、") || "没有新内容"}`);
+    if (s.following) out.push(`关注列表：${n(s.following.following)} 人`);
+    if (s.media && typeof s.media === "object") {
+      if (s.media.error) out.push(`下载媒体出错：${s.media.error}`);
+      else { const m = s.media, extra = [["dedup", "重复的"], ["too_large", "过大跳过"], ["failed", "失败"], ["gone", "已删除"]].filter(([k]) => n(m[k])).map(([k, t]) => `${t} ${n(m[k])}`);
+        out.push(`下载媒体：${n(m.done)} 个${extra.length ? "（" + extra.join("，") + "）" : ""}`); }
+    }
+    if (s.recovered_payloads) out.push(`补存上次中断时已付费的内容：${n(s.recovered_payloads)} 页`);
+    return out;
   }
+
   function candHtml(modes) {
     const u = T.cand, d = S.settings || {};
     const mode = T.mode ?? d["watch.default_backfill"] ?? "now", val = T.value ?? d["watch.default_value"] ?? 50;
@@ -900,11 +929,19 @@
   // ------------------------------------------------------------------ costs page
   async function renderCosts() {
     const box = document.getElementById("content");
-    const c = await api("/api/costs"); const st = S.status || {};
+    const [c, jb] = await Promise.all([api("/api/costs"), api("/api/jobs?limit=50")]); const st = S.status || {};
     box.innerHTML = `<div class="panels">
       <section class="panel"><h3>概况</h3><div class="row mono" style="gap:24px">
         <span>余额 <b>${money(st.balance)}</b></span><span>本月估算 ${money3(st.spent_month)}</span><span>今天 ${money3(st.spent_today)}</span><span>累计 ${money3(st.spent_total)}</span></div>
         <p class="help" style="margin:0">「实际」是两次余额快照之间的差，「估算」是同一时段本地按单价算的。两者对不上说明单价需要调整（在抓取任务页的「单价」里改）。X 的扣费偶尔会延迟几分钟入账。</p></section>
+      <section class="panel" id="p-runs"><h3>运行记录</h3>
+        <p class="help" style="margin:0">每次同步（自动或手动）更新了什么、更新了多少，花了多少钱。「估算花费」按本地单价算，「余额」是运行结束时 X 给的余额。</p>
+        <div class="tablewrap"><table class="runs"><thead><tr><th>开始</th><th>任务</th><th>结果</th><th>更新内容</th><th class="num">估算花费</th><th class="num">余额</th></tr></thead><tbody>
+          ${jb.runs.map(r => { const d = runDetail(r, jb.names); return `<tr><td class="mono">${full(r.started_at)}</td><td>${esc(jobName(r.job_key) || r.job_key)}</td>
+            <td>${r.status === "ok" ? `<span class="pill ok">完成</span>` : r.status === "running" ? `<span class="pill dim">运行中</span>` : `<span class="pill bad">${r.status === "halted" ? "被闸门停止" : "出错"}</span>`}</td>
+            <td class="wrap upd">${r.error ? `<div class="warn-text">${esc(r.error)}</div>` : ""}${d.length ? d.map(x => `<div>${esc(x)}</div>`).join("") : r.error ? "" : `<span class="muted">没有更新</span>`}</td>
+            <td class="num">${money3(r.est_cost_usd)}</td><td class="num">${money(r.balance_after)}</td></tr>`; }).join("") || `<tr><td colspan="6" class="muted">还没有运行记录</td></tr>`}
+        </tbody></table></div></section>
       <section class="panel"><h3>对账</h3><div class="tablewrap"><table><thead><tr><th>从</th><th>到</th><th class="num">实际</th><th class="num">估算</th><th class="num">调用</th></tr></thead><tbody>
         ${c.reconcile.map(r => `<tr class="${Math.abs(r.actual - r.estimate) >= 0.01 ? "mismatch" : ""}"><td class="mono">${full(r.from)}</td><td class="mono">${full(r.to)}</td><td class="num">${money3(r.actual)}</td><td class="num">${money3(r.estimate)}</td><td class="num">${r.calls}</td></tr>`).join("") || `<tr><td colspan="5" class="muted">还没有数据</td></tr>`}</tbody></table></div></section>
       <section class="panel"><h3>按接口</h3><div class="tablewrap"><table><thead><tr><th>接口</th><th class="num">调用</th><th class="num">返回条数</th><th class="num">估算</th></tr></thead><tbody>
@@ -1137,6 +1174,9 @@
           toast("已结清"); await refreshStatus(); return renderCosts(); } catch (err) { toast(err.message); } return; }
       // tasks
       const go = t.closest("[data-goto]"); if (go) { S.gotoPanel = go.dataset.goto; }
+      const jp = t.closest("[data-jump]"); if (jp) { const el = document.getElementById("p-" + jp.dataset.jump); if (el) {
+        el.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
+        const pan = el.closest(".panel") || el; pan.classList.remove("flash"); void pan.offsetWidth; pan.classList.add("flash"); } return; }
       if (t.closest("#side-edit, [data-side-edit]")) return sideEditor();
       if (t.closest("#imp-up")) return uploadArchive();
       const isc = t.closest("[data-impscan]"); if (isc) return scanArchive(isc.dataset.impscan);

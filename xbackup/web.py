@@ -926,8 +926,29 @@ def create_app(cfg) -> FastAPI:
 
     @app.get("/api/jobs")
     def job_list(limit: int = 30):
-        rows = db().execute("SELECT * FROM job_runs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-        return {"running": jobs.running(cfg), "runs": [_row(r) for r in rows]}
+        conn = db()
+        rows = conn.execute("SELECT * FROM job_runs ORDER BY id DESC LIMIT ?", (min(limit, 200),)).fetchall()
+        # names for the folder and account ids in the summaries, so the page can say what changed
+        fids, uids = set(), set()
+        for r in rows:
+            try:
+                sm = json.loads(r["summary_json"] or "{}")
+            except ValueError:
+                continue
+            if isinstance(sm.get("folders"), dict):
+                fids.update(sm["folders"])
+            if isinstance(sm.get("users"), dict):
+                uids.update(sm["users"])
+        q = lambda ids: ",".join("?" * len(ids))   # noqa: E731
+        folders = {r_[0]: r_[1] for r_ in conn.execute(
+            f"SELECT folder_id, name FROM x_folders WHERE folder_id IN ({q(fids)})", list(fids))} if fids else {}
+        users = {r_[0]: r_[1] for r_ in conn.execute(
+            f"SELECT user_id, username FROM users WHERE user_id IN ({q(uids)})", list(uids))} if uids else {}
+        parts = {p_: {"on": jobs.part_on(cfg, p_), "every": jobs.part_every(cfg, p_),
+                      "last_run": jobs.part_last_run(conn, p_), "due": jobs.part_due(cfg, conn, p_)}
+                 for p_ in jobs.PARTS}
+        return {"running": jobs.running(cfg), "runs": [_row(r) for r in rows],
+                "names": {"folders": folders, "users": users}, "parts": parts}
 
     @app.get("/api/costs")
     def costs():

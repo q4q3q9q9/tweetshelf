@@ -54,6 +54,12 @@ EDITABLE = {
     "budget.min_balance_usd": _num(0, 10000),
     "budget.daily_usd": _num(0, 1000),
     "folders.check_every_days": _num(1, 60, int),   # whole days: folders are checked by the daily run
+    "folders.enabled": _bool,
+    "bookmarks.every_days": _num(1, 60, int),
+    "watch.enabled": _bool,
+    "watch.every_days": _num(1, 60, int),
+    "likes.every_days": _num(1, 60, int),
+    "mine.every_days": _num(1, 60, int),
     "folders.confirm_above": _num(1, 100000, int),
     "folders.unfiled_policy": _choice(POLICY),
     "folders.default_policy": _choice(POLICY),
