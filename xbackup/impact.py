@@ -5,7 +5,6 @@ configured unit prices and averages observed in this archive."""
 from __future__ import annotations
 
 import json
-import math
 from datetime import datetime, timezone
 
 from . import settings as S
@@ -69,6 +68,10 @@ def held_summary(cfg, conn) -> dict:
             out[fid] = {"posts": n, "usd": round(n * per, 2)}
     return {"folders": out, "posts": sum(v["posts"] for v in out.values()),
             "usd": round(sum(v["usd"] for v in out.values()), 2)}
+
+
+def _days_txt(d: float) -> str:
+    return f"{d * 24:.0f} 小时" if d < 1 else f"{d:.0f} 天" if d >= 2 else f"{d:.1f} 天"
 
 
 def _days_since(ts: str | None) -> float:
@@ -136,6 +139,16 @@ def _bookmark_items_per_run(new: float, page: int, stop_after: int) -> int:
     return got
 
 
+def _bookmark_reads(conn, cur: dict, days: float, page: int | None = None, stop: int | None = None) -> tuple[int, float]:
+    """Bookmarks a sync reads after `days` (and the new ones expected), with the run's own
+    rules: the same first page (auto_page_size) and the same page growth."""
+    from .sync import auto_page_size
+    stop = cur["bookmarks.stop_after_known"] if stop is None else stop
+    page = cur["bookmarks.first_page_size"] if page is None else page
+    expected = _new_bookmarks_per_day(conn) * days
+    return _bookmark_items_per_run(expected, page or auto_page_size(conn, stop, days), stop), expected
+
+
 def _user_posts_per_day(conn, uid: str) -> float:
     u = conn.execute("SELECT tweet_count, account_created_at FROM users WHERE user_id=?", (uid,)).fetchone()
     if not u or not u["tweet_count"] or not u["account_created_at"]:
@@ -174,6 +187,20 @@ def preview(cfg, conn, changes: dict) -> dict:
         items.append({"label": label, "once_usd": round(once, 3), "daily_usd": round(daily, 3),
                       "detail": detail, "disk_mb": round(disk_mb, 1)})
 
+    # a paid run first finishes responses left over from an interrupted one (replay_pending)
+    paid_run = any((k.startswith("action:") and k not in ("action:daily", "action:manual"))
+                   or k.startswith(("folder_held:", "folder_import:")) for k in changes)
+    if paid_run:
+        from .sync import pending_lookups
+        left = pending_lookups(conn)
+        if left["payloads"]:
+            n_posts, n_users = left["posts"], left["users"]
+            add("先补完上次中断的同步", once=n_posts * folder_post_cost(cfg, conn) + n_users * p["user_read"],
+                detail=(f"上次中断时有 {left['payloads']} 个已付费的响应没存完，这次会先补完：内容本身不再收费，"
+                        f"还缺 {n_posts} 条引用的推文、{n_users} 个作者要向 X 查询"
+                        if n_posts or n_users else
+                        f"上次中断时有 {left['payloads']} 个已付费的响应没存完，这次会先补完，不用再查询，不收费"))
+
     for key, new in changes.items():
         if key == "action:following":
             n = conn.execute("SELECT COUNT(*) FROM following").fetchone()[0]
@@ -201,6 +228,9 @@ def preview(cfg, conn, changes: dict) -> dict:
             names = {"bookmarks": "action:bookmarks", "folders": "action:folders", "watch": "action:users",
                      "likes": "action:likes", "mine": "action:mine"}
             parts = {names[p_]: True for p_ in daily_parts(cfg, conn)}
+            if not parts:
+                add("每日同步", detail="今天没有开着并且到期的付费项：只下载媒体、备份数据库，不调用 X 的付费接口")
+                continue
             for i in preview(cfg, conn, parts)["items"]:       # one run: a day's share is paid once
                 items.append({**i, "once_usd": round(i["once_usd"] + i["daily_usd"], 3), "daily_usd": 0.0})
             continue
@@ -245,11 +275,13 @@ def preview(cfg, conn, changes: dict) -> dict:
         if key == "action:bookmarks":
             from .sync import _backfill_done
             if _backfill_done(conn):
-                per_run = _bookmark_items_per_run(_new_bookmarks_per_day(conn), cur["bookmarks.first_page_size"]
-                                                  or math.ceil(_new_bookmarks_per_day(conn) * 1.15) + cur["bookmarks.stop_after_known"],
-                                                  cur["bookmarks.stop_after_known"])
+                from .sync import bookmark_gap_days
+                gap = bookmark_gap_days(conn)
+                per_run, expected = _bookmark_reads(conn, cur, gap)
                 add("同步全部书签（一次）", once=per_run * unit["bookmark"],
-                    detail=(f"之前已经导入过全部书签，这次只读最新的，约 {per_run} 条，遇到已存的就停。"
+                    detail=(f"之前已经导入过全部书签，这次只读最新的：距上次同步约 {_days_txt(gap)}，"
+                            f"按每天约 {expected / gap:.0f} 条估新书签约 {expected:.0f} 条，"
+                            f"加上翻页规则共约读 {per_run} 条，遇到已存的就停。"
                             "不看文件夹设置：不在下载文件夹里的新书签也会存下来"))
             else:
                 add("导入全部书签（一次）", once=800 * unit["bookmark"],
@@ -375,18 +407,22 @@ def preview(cfg, conn, changes: dict) -> dict:
         if key not in S.EDITABLE or cur.get(key) == new:
             continue
         if key == "bookmarks.enabled":
-            from .sync import _backfill_done
-            per_run = _bookmark_items_per_run(_new_bookmarks_per_day(conn), cur["bookmarks.first_page_size"]
-                                              or math.ceil(_new_bookmarks_per_day(conn) * 1.15) + cur["bookmarks.stop_after_known"],
-                                              cur["bookmarks.stop_after_known"])
+            from .sync import _backfill_done, bookmark_gap_days
+            every = max(1, int(changes.get("bookmarks.every_days", cur.get("bookmarks.every_days") or 1)))
+            per_run, _ = _bookmark_reads(conn, cur, every)
             if new:
-                first = 0 if _backfill_done(conn) else 800
-                add("同步全部书签", once=first * unit["bookmark"], daily=per_run * unit["bookmark"],
-                    detail=(f"第一次会读最近的书签（X 最多给 800 条），每条约 ${unit['bookmark']:.3f}（含媒体）；"
-                            f"之后每天约读 {per_run} 条。图片是否下载看各文件夹和「不在文件夹的书签」的设置" if first else
-                            f"之前已经导入过；之后每天约读 {per_run} 条"))
+                if _backfill_done(conn):
+                    gap = bookmark_gap_days(conn)
+                    first_n = _bookmark_reads(conn, cur, gap)[0] if gap > every else 0
+                    add("同步全部书签", once=first_n * unit["bookmark"], daily=per_run / every * unit["bookmark"],
+                        detail=("之前已经导入过。" + (f"距上次同步约 {_days_txt(gap)}，第一次约读 {first_n} 条；" if first_n else "")
+                                + f"之后每 {every} 天约读 {per_run} 条"))
+                else:
+                    add("同步全部书签", once=800 * unit["bookmark"], daily=per_run / every * unit["bookmark"],
+                        detail=(f"第一次会读最近的书签（X 最多给 800 条），每条约 ${unit['bookmark']:.3f}（含媒体）；"
+                                f"之后每 {every} 天约读 {per_run} 条。图片是否下载看各文件夹和「不在文件夹的书签」的设置"))
             else:
-                add("停止同步全部书签", daily=-per_run * unit["bookmark"],
+                add("停止同步全部书签", daily=-per_run / every * unit["bookmark"],
                     detail="只抓你选了「下载 / 只存文字」的文件夹；已存的保留")
             continue
         if key in ("likes.enabled", "mine.enabled"):
@@ -419,17 +455,16 @@ def preview(cfg, conn, changes: dict) -> dict:
                          "不含转推；图片和视频会下载。")))
             continue
         if key in ("bookmarks.first_page_size", "bookmarks.stop_after_known"):
-            new_per_day = _new_bookmarks_per_day(conn)
+            every = max(1, int(changes.get("bookmarks.every_days", cur.get("bookmarks.every_days") or 1)))
             page_old, stop_old = cur["bookmarks.first_page_size"], cur["bookmarks.stop_after_known"]
             page_new = int(changes.get("bookmarks.first_page_size", page_old))
             stop_new = int(changes.get("bookmarks.stop_after_known", stop_old))
-            auto = lambda stop: math.ceil(new_per_day * 1.15) + stop
-            old = _bookmark_items_per_run(new_per_day, page_old or auto(stop_old), stop_old)
-            nw = _bookmark_items_per_run(new_per_day, page_new or auto(stop_new), stop_new)
+            old, expected = _bookmark_reads(conn, cur, every, page_old, stop_old)
+            nw, _ = _bookmark_reads(conn, cur, every, page_new, stop_new)
             if any(i["label"] == "书签同步" for i in items):
                 continue
-            add("书签同步", daily=(nw - old) * unit["bookmark"],
-                detail=f"按每天约 {new_per_day:.0f} 条新书签：每次同步读取约 {old} → {nw} 条（每条约 ${unit['bookmark']:.3f}，含平均 {unit['avg_media_bookmark']:.1f} 个媒体）")
+            add("书签同步", daily=(nw - old) / every * unit["bookmark"],
+                detail=f"每 {every} 天同步一次，按每次约 {expected:.0f} 条新书签：每次读取约 {old} → {nw} 条（每条约 ${unit['bookmark']:.3f}，含平均 {unit['avg_media_bookmark']:.1f} 个媒体）")
         elif key == "media.max_video_mb":
             lim = int(new) * 1048576
             r = conn.execute("""SELECT COUNT(*), COALESCE(SUM(bytes),0) FROM media WHERE download_status='skipped'

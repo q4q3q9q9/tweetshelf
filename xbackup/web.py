@@ -500,16 +500,26 @@ def create_app(cfg) -> FastAPI:
         return r
 
     @app.get("/api/media/progress")
-    def media_progress(since: int = 0):
+    def media_progress(since: int = 0, epoch: str = ""):
         """Light poll for the page while media downloads: in memory, plus the rows of media
         whose state changed since `since` (so cards update without reloading the page)."""
-        p = media.PROGRESS.snapshot(max(0, since))
+        P = media.PROGRESS
+        since = max(0, since)
+        # a cursor from before a restart (another epoch, or ahead of this process's count)
+        # says nothing about what changed since: start over and have the page reload its state
+        reset = since > 0 and (epoch != P.epoch or since > P.seq)
+        if reset:
+            # the page reloads everything it shows (lost), so it continues from here
+            p = P.snapshot(P.seq)
+            keys, cursor, more, lost = [], P.seq, False, True
+        else:
+            p = P.snapshot(since)
+            keys, cursor, more, lost = P.changes(since, 200)
         p.pop("finished"), p.pop("lost")
-        keys, cursor, more, lost = media.PROGRESS.changes(max(0, since), 200)
         # seq: where the next call continues (only as far as returned); more: call again now;
         # lost: changes were dropped before this page asked, so it reloads what it shows
-        return {**p, "seq": cursor, "more": more, "lost": lost, "running": _running_out(cfg),
-                "media": _media_by_key(db(), keys)}
+        return {**p, "seq": cursor, "epoch": P.epoch, "more": more, "lost": lost,
+                "running": _running_out(cfg), "media": _media_by_key(db(), keys)}
 
     @app.post("/api/media/state")
     def media_state(body: dict = Body(...)):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import secrets
 import threading
 import time
 from collections import deque
@@ -67,6 +68,9 @@ class Progress:
         self.items: dict[str, dict] = {}       # media_key -> {got, total}
         self.finished: deque = deque(maxlen=500)   # (seq, media_key)
         self.seq = 0
+        # the cursor only means something within this process: a page that asks with another
+        # epoch (the server restarted) starts over and reloads what it shows
+        self.epoch = secrets.token_hex(4)
 
     def start(self, total: int) -> None:
         with self.lock:

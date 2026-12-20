@@ -349,7 +349,7 @@
     mediaChanged(map);
   }
   // live download progress: a light in-memory poll, every second while something downloads
-  const MP = { since: 0, timer: null, busy: false, probed: new Set() };
+  const MP = { since: 0, epoch: "", timer: null, busy: false, probed: new Set() };
   function applyProgress(items) {
     const live = new Map(items.map(x => [x.key, x]));
     document.querySelectorAll("[data-mk]").forEach(el => {
@@ -363,8 +363,8 @@
   async function pollMedia() {
     if (MP.busy) return; MP.busy = true; clearTimeout(MP.timer); MP.timer = null;
     let r;
-    try { r = await api(`/api/media/progress?since=${MP.since}`); } catch { MP.busy = false; return; }
-    MP.busy = false; MP.since = r.seq;
+    try { r = await api(`/api/media/progress?since=${MP.since}&epoch=${MP.epoch}`); } catch { MP.busy = false; return; }
+    MP.busy = false; MP.since = r.seq; MP.epoch = r.epoch;
     if (r.lost) await reloadMediaState();
     if (Object.keys(r.media).length) mediaChanged(r.media);
     applyProgress(r.items);

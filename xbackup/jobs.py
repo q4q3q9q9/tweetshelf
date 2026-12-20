@@ -6,7 +6,7 @@ import json
 import os
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 from . import settings
 from .db import connect, get_meta, now, set_meta
@@ -199,13 +199,25 @@ def part_last_run(conn, part: str) -> str | None:
     return row["last_run_at"] if row else None
 
 
-def part_due(cfg, conn, part: str) -> bool:
+def _cycle_day(cfg, dt: datetime):
+    """The scheduling day a local time belongs to: days start at schedule.daily_time, so a run
+    at 05:00 with a 06:00 schedule still counts for the day before."""
+    try:
+        h, m = map(int, str((cfg.raw.get("schedule") or {}).get("daily_time", "06:00")).split(":"))
+    except ValueError:
+        h, m = 6, 0
+    return (dt - timedelta(hours=h, minutes=m)).date()
+
+
+def part_due(cfg, conn, part: str, now_dt: datetime | None = None) -> bool:
+    """Due when at least `every` scheduling days have passed since its last run. Counted in
+    days, not hours: a run that finished late yesterday does not push today's run back."""
     last = part_last_run(conn, part)
     if not last:
         return True
-    last_dt = datetime.fromisoformat(last.replace("Z", "+00:00"))
-    # an hour of slack: a run that started a little later yesterday is still due today
-    return datetime.now(timezone.utc) - last_dt >= timedelta(days=part_every(cfg, part)) - timedelta(hours=1)
+    last_dt = datetime.fromisoformat(last.replace("Z", "+00:00")).astimezone().replace(tzinfo=None)
+    now_dt = now_dt or datetime.now()
+    return (_cycle_day(cfg, now_dt) - _cycle_day(cfg, last_dt)).days >= part_every(cfg, part)
 
 
 def mark_part(conn, part: str) -> None:
@@ -214,9 +226,9 @@ def mark_part(conn, part: str) -> None:
                  (f"part:{part}", now()))
 
 
-def daily_parts(cfg, conn) -> list[str]:
+def daily_parts(cfg, conn, now_dt: datetime | None = None) -> list[str]:
     """The parts today's run does: switched on and due."""
-    return [p for p in PARTS if part_on(cfg, p) and part_due(cfg, conn, p)]
+    return [p for p in PARTS if part_on(cfg, p) and part_due(cfg, conn, p, now_dt)]
 
 
 def folders_due(cfg, conn) -> bool:
@@ -258,6 +270,16 @@ def run(cfg, name: str, conn=None, *, _slot: int | None = None, **kw) -> dict:
                 _record_free(conn, "import", started, out)
                 return out
             name = "likes-fill"
+        if name == "daily" and not daily_parts(cfg, conn):
+            # nothing switched on is due today: no paid request at all (not even finishing a
+            # response left from an interrupted run; the next paid run does that, and its
+            # preview lists it). Media and the backup still run.
+            CURRENT["step"] = "media"
+            started = now()
+            out["parts"] = []
+            out["media"] = run_media(conn, cfg)
+            _record_free(conn, "daily", started, out)
+            return out
         halt = None
         try:
             _paid(cfg, conn, name, out, kw)

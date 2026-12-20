@@ -2580,7 +2580,7 @@ check("M1 progress reported bytes as they arrived, total = files to download",
 snap = media.PROGRESS.snapshot(seq0)
 check("M1 after the run: not active, both changes listed for the page",
       not snap["active"] and set(snap["finished"]) == {"km_bad", "km_ok"} and snap["items"] == [], snap)
-r_ = lan.get(f"/api/media/progress?since={seq0}")
+r_ = lan.get(f"/api/media/progress?since={seq0}&epoch={media.PROGRESS.epoch}")
 check("M1 progress endpoint returns the changed media rows",
       r_.status_code == 200 and r_.json()["media"]["km_ok"]["status"] == "done" and r_.json()["seq"] == media.PROGRESS.seq, r_.text[:300])
 
@@ -2658,14 +2658,15 @@ base = media.PROGRESS.seq
 for _ in range(201):
     media.PROGRESS.changed("km_new")
 media.PROGRESS.changed("km_race")         # the 202nd change, after the page's 200
-r1 = lan.get(f"/api/media/progress?since={base}").json()
-r2 = lan.get(f"/api/media/progress?since={r1['seq']}").json()
+ep_ = media.PROGRESS.epoch
+r1 = lan.get(f"/api/media/progress?since={base}&epoch={ep_}").json()
+r2 = lan.get(f"/api/media/progress?since={r1['seq']}&epoch={r1['epoch']}").json()
 check("M3 more than 200 changes: cursor stops at what was returned, the rest comes next",
       r1["more"] and r1["seq"] == base + 200 and list(r1["media"]) == ["km_new"]
       and not r2["more"] and set(r2["media"]) == {"km_new", "km_race"} and r2["seq"] == media.PROGRESS.seq, (r1["seq"], r2))
 for _ in range(600):
     media.PROGRESS.changed("km_new")
-r3 = lan.get(f"/api/media/progress?since={base}").json()
+r3 = lan.get(f"/api/media/progress?since={base}&epoch={ep_}").json()
 st_ = lan.post("/api/media/state", json={"keys": ["km_race"]}).json()
 check("M3 changes dropped before the page asked: reported as lost; state can be reloaded",
       r3["lost"] and st_["media"]["km_race"]["status"] == "done", (r3["lost"], st_))
@@ -2679,9 +2680,10 @@ check("TS1 folder interval: half a day refused (the daily run checks it), whole 
 from xbackup.jobs import folders_due  # noqa: E402
 conn.execute("""INSERT INTO sync_state(job_key,last_run_at) VALUES('folders',?)
                 ON CONFLICT(job_key) DO UPDATE SET last_run_at=excluded.last_run_at""",
-             ((datetime.now(timezone.utc) - timedelta(hours=13)).isoformat(),))
+             (datetime.now(timezone.utc).isoformat(),))
 cfg.raw["folders"]["check_every_days"] = 0.5      # stored by an older version
-check("TS1 an older half-day value counts as daily", not folders_due(cfg, conn))
+check("TS1 an older half-day value counts as daily",
+      not folders_due(cfg, conn) and jobs_mod.part_every(cfg, "folders") == 1)
 
 
 # ---- P1 daily run: each part has its own switch and interval; every run is in the history ---
@@ -2748,6 +2750,79 @@ good = settings.save(conn, {"folders.enabled": False, "watch.every_days": 2})
 check("P1 settings: intervals are whole days from 1; part switches save",
       "errors" in bad and good.get("saved") == {"folders.enabled": False, "watch.every_days": 2}, (bad, good))
 conn.execute("DELETE FROM settings")
+
+# ---- P2 review: nothing due -> no paid request; due by scheduling day; bookmark span; cursor ---
+import math  # noqa: E402
+from xbackup import impact as impact_mod  # noqa: E402
+from xbackup.ingest import stash as stash_p  # noqa: E402
+from xbackup.sync import auto_page_size as aps_p  # noqa: E402
+saved_rp = jobs_mod.replay_pending
+jobs_mod.replay_pending = lambda cli_, c_: calls_p.append("replay") or 0
+pid_p = stash_p(conn, {"data": [{"id": "98801", "author_id": "uP2x", "text": "q",
+                                 "referenced_tweets": [{"type": "quoted", "id": "98802"}]}]}, "bookmark")
+for part in jobs_mod.PARTS:
+    cfg.raw[part]["enabled"] = False
+off = daily_calls()
+pv_off = impact_mod.preview(cfg, conn, {"action:daily": True})
+row_off = conn.execute("SELECT job_key, est_cost_usd, summary_json FROM job_runs ORDER BY id DESC").fetchone()
+check("P2 every part off, a paid response left over: the daily run only downloads media (no paid request)",
+      off == ["media"] and row_off["job_key"] == "daily" and json.loads(row_off["summary_json"])["parts"] == [], (off, dict(row_off)))
+check("P2 ...and its preview says so, at $0", pv_off["once_usd"] == 0 and "不调用" in pv_off["items"][0]["detail"], pv_off)
+cfg.raw["mine"]["enabled"] = True
+conn.execute("DELETE FROM sync_state WHERE job_key='part:mine'")
+pv_on = impact_mod.preview(cfg, conn, {"action:daily": True})
+rec = [i for i in pv_on["items"] if i["label"] == "先补完上次中断的同步"]
+check("P2 a part is due: the preview lists finishing the left-over response, with its lookups' cost",
+      len(rec) == 1 and rec[0]["once_usd"] > 0 and "1 条引用" in rec[0]["detail"] and "1 个作者" in rec[0]["detail"], pv_on["items"])
+on_ = daily_calls()
+check("P2 ...and the run does finish it first", on_[:2] == ["replay", "mine"], on_)
+conn.execute("DELETE FROM pending_payloads WHERE id=?", (pid_p,))
+jobs_mod.replay_pending = saved_rp
+
+cfg.raw.setdefault("schedule", {})["daily_time"] = "06:00"
+cfg.raw["mine"]["every_days"] = 1
+
+
+def due_at(last_local, now_local, every=1):
+    cfg.raw["mine"]["every_days"] = every
+    conn.execute("""INSERT INTO sync_state(job_key,last_run_at) VALUES('part:mine',?)
+                    ON CONFLICT(job_key) DO UPDATE SET last_run_at=excluded.last_run_at""",
+                 (last_local.astimezone().astimezone(timezone.utc).isoformat(),))
+    return jobs_mod.part_due(cfg, conn, "mine", now_local)
+
+
+d0 = datetime(2026, 12, 20, 6, 0)
+check("P2 daily: finished yesterday 08:00, today's 06:00 run is due", due_at(d0 - timedelta(hours=22), d0))
+check("P2 daily: ran by hand today at 05:00 (before the schedule): today's run is still due",
+      due_at(d0 - timedelta(hours=1), d0))
+check("P2 daily: ran today at 10:00, not due again until tomorrow's run",
+      not due_at(d0 + timedelta(hours=4), d0 + timedelta(hours=14)) and due_at(d0 + timedelta(hours=4), d0 + timedelta(days=1)))
+check("P2 every 2 days: yesterday's late run is not due today, due the day after",
+      not due_at(d0 - timedelta(hours=22), d0, 2) and due_at(d0 - timedelta(hours=22), d0 + timedelta(days=1), 2))
+cfg.raw["mine"]["every_days"] = 1
+
+set_meta(conn, "bookmarks_backfill_done", 1)
+conn.execute("""INSERT INTO sync_state(job_key,last_run_at) VALUES('bookmarks',?)
+                ON CONFLICT(job_key) DO UPDATE SET last_run_at=excluded.last_run_at""",
+             ((datetime.now(timezone.utc) - timedelta(days=7)).isoformat(),))
+cur_p = settings.current(cfg)
+stop_p = cur_p["bookmarks.stop_after_known"]
+rate_p = impact_mod._new_bookmarks_per_day(conn)
+pv_b = impact_mod.preview(cfg, conn, {"action:bookmarks": True})["items"][0]
+want_b = impact_mod._bookmark_items_per_run(rate_p * 7, cur_p["bookmarks.first_page_size"] or aps_p(conn, stop_p), stop_p)
+one_day = impact_mod._bookmark_items_per_run(rate_p, math.ceil(rate_p * 1.15) + stop_p, stop_p)
+check("P2 bookmarks a week after the last sync: the preview uses the run's own span and first page",
+      f"约读 {want_b} 条" in pv_b["detail"] and "7 天" in pv_b["detail"] and want_b > one_day, (pv_b, want_b, one_day))
+
+P_ = media.PROGRESS
+P_.changed("km_race")
+r_old = lan.get("/api/media/progress?since=51&epoch=beforerestart").json()
+check("P2 progress cursor from before a restart: the page is told to reload, and continues from this process's position",
+      r_old["lost"] and r_old["epoch"] == P_.epoch and r_old["seq"] == P_.seq and not r_old["more"],
+      {k: r_old[k] for k in ("lost", "seq", "epoch")})
+r_ahead = lan.get(f"/api/media/progress?since={P_.seq + 50}&epoch={P_.epoch}").json()
+check("P2 a cursor ahead of this process's count is treated the same", r_ahead["lost"], r_ahead["seq"])
+
 for k, v in saved_p.items():
     setattr(jobs_mod, k, v)
 owned_mod.sync_owned, XClient.balance = saved_so, saved_bal
